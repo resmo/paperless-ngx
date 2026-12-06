@@ -773,6 +773,7 @@ class TestParseMediaStorage:
                 "secret_key": "secret",
                 "addressing_style": "path",
                 "file_overwrite": True,
+                "max_memory_size": 10 * 1024 * 1024,
             },
         }
 

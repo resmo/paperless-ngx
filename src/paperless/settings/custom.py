@@ -52,6 +52,9 @@ def parse_media_storage() -> dict[str, Any] | None:
             ),
             # media_storage relies on saves replacing existing files
             "file_overwrite": True,
+            # Opened files spill to a temporary file above this size, the
+            # default 0 keeps every file in memory
+            "max_memory_size": 10 * 1024 * 1024,
         },
     }
 
