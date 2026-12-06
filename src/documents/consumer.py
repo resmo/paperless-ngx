@@ -1,8 +1,8 @@
 import datetime
 import logging
 import os
-import shutil
 import tempfile
+from contextlib import nullcontext
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -17,12 +17,12 @@ from django.db.models import Q
 from django.utils import timezone
 from rest_framework.reverse import reverse
 
+from documents import media_storage
 from documents.barcodes import read_barcode_values
 from documents.classifier import load_classifier
 from documents.data_models import ConsumableDocument
 from documents.data_models import ConsumeFileSuccessResult
 from documents.data_models import DocumentMetadataOverrides
-from documents.file_handling import create_source_path_directory
 from documents.file_handling import generate_filename
 from documents.file_handling import generate_unique_filename
 from documents.file_handling import validate_path_in_root
@@ -56,7 +56,6 @@ from documents.signals import document_updated
 from documents.signals.handlers import run_workflows
 from documents.templating.workflows import parse_w_workflow_placeholders
 from documents.utils import compute_checksum
-from documents.utils import copy_basic_file_stats
 from documents.utils import copy_file_with_basic_stats
 from documents.utils import run_subprocess
 from documents.versioning import get_root_document
@@ -370,13 +369,6 @@ class ConsumerPlugin(
         script_env["DOCUMENT_MODIFIED"] = str(document.modified)
         script_env["DOCUMENT_ADDED"] = str(document.added)
         script_env["DOCUMENT_FILE_NAME"] = document.get_public_filename()
-        script_env["DOCUMENT_SOURCE_PATH"] = os.path.normpath(document.source_path)
-        script_env["DOCUMENT_ARCHIVE_PATH"] = os.path.normpath(
-            str(document.archive_path),
-        )
-        script_env["DOCUMENT_THUMBNAIL_PATH"] = os.path.normpath(
-            document.thumbnail_path,
-        )
         script_env["DOCUMENT_DOWNLOAD_URL"] = reverse(
             "document-download",
             kwargs={"pk": document.pk},
@@ -396,13 +388,28 @@ class ConsumerPlugin(
         script_env["TASK_ID"] = self.task_id or ""
 
         try:
-            run_subprocess(
-                [
-                    settings.POST_CONSUME_SCRIPT,
-                ],
-                script_env,
-                self.log,
-            )
+            # With a media storage, the script gets temporary local copies
+            with (
+                media_storage.local_copy(document.source_path) as source_path,
+                media_storage.local_copy(document.thumbnail_path) as thumbnail_path,
+                media_storage.local_copy(document.archive_path)
+                if document.archive_path
+                else nullcontext(document.archive_path) as archive_path,
+            ):
+                script_env["DOCUMENT_SOURCE_PATH"] = os.path.normpath(source_path)
+                script_env["DOCUMENT_ARCHIVE_PATH"] = os.path.normpath(
+                    str(archive_path),
+                )
+                script_env["DOCUMENT_THUMBNAIL_PATH"] = os.path.normpath(
+                    thumbnail_path,
+                )
+                run_subprocess(
+                    [
+                        settings.POST_CONSUME_SCRIPT,
+                    ],
+                    script_env,
+                    self.log,
+                )
 
         except Exception as e:
             self._fail(
@@ -740,16 +747,14 @@ class ConsumerPlugin(
                                 document.source_path,
                                 settings.ORIGINALS_DIR,
                             )
-                            create_source_path_directory(document.source_path)
-
-                            self._write(
+                            media_storage.copy(
                                 self.unmodified_original
                                 if self.unmodified_original is not None
                                 else self.working_copy,
                                 document.source_path,
                             )
 
-                            self._write(
+                            media_storage.copy(
                                 thumbnail,
                                 document.thumbnail_path,
                             )
@@ -776,14 +781,13 @@ class ConsumerPlugin(
                                     document.archive_path,
                                     settings.ARCHIVE_DIR,
                                 )
-                                create_source_path_directory(document.archive_path)
-                                self._write(
+                                media_storage.copy(
                                     archive_path,
                                     document.archive_path,
                                 )
 
                                 document.archive_checksum = compute_checksum(
-                                    document.archive_path,
+                                    archive_path,
                                 )
 
                         # Any filename follow-up from this save is deferred by
@@ -1145,19 +1149,6 @@ class ConsumerPlugin(
                 DocumentBarcode(document=document, **barcode)
                 for barcode in self.metadata.barcodes
             )
-
-    def _write(self, source, target) -> None:
-        with (
-            Path(source).open("rb") as read_file,
-            Path(target).open("wb") as write_file,
-        ):
-            shutil.copyfileobj(read_file, write_file)
-
-        # Attempt to copy file's original stats, but it's ok if we can't
-        try:
-            copy_basic_file_stats(source, target)
-        except Exception:  # pragma: no cover
-            pass
 
 
 class ConsumerPreflightPlugin(

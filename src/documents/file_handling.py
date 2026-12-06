@@ -4,6 +4,7 @@ from pathlib import Path
 
 from django.conf import settings
 
+from documents import media_storage
 from documents.models import Document
 from documents.templating.filepath import is_safe_relative_path
 from documents.templating.filepath import validate_filepath_template_and_render
@@ -98,7 +99,9 @@ def generate_unique_filename(doc, *, archive_filename=False) -> Path:
             # No directory structure
             simple_pdf_name = Path(Path(doc.filename).stem + ".pdf")
 
-        if simple_pdf_name == old_filename or not (root / simple_pdf_name).exists():
+        if simple_pdf_name == old_filename or not media_storage.exists(
+            root / simple_pdf_name,
+        ):
             return simple_pdf_name
 
     file_extension = ".pdf" if archive_filename else doc.file_type
@@ -116,7 +119,7 @@ def generate_unique_filename(doc, *, archive_filename=False) -> Path:
             # still the same as before.
             return new_filename
 
-        if (root / new_filename).exists():
+        if media_storage.exists(root / new_filename):
             counter += 1
         else:
             return new_filename

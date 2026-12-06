@@ -3,17 +3,21 @@ import shutil
 import stat
 import tempfile
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unittest import mock
 from unittest.mock import MagicMock
 
+import pytest
 from django.conf import settings
 from django.contrib.auth.models import Group
 from django.contrib.auth.models import User
+from django.core.files.base import ContentFile
 from django.test import TestCase
 from django.test import override_settings
 from django.utils import timezone
 from guardian.core import ObjectPermissionChecker
 
+from documents import media_storage
 from documents.barcodes import BarcodePlugin
 from documents.consumer import ConsumerError
 from documents.consumer import ConsumerPlugin
@@ -47,6 +51,11 @@ from paperless_testing.permissions import grant_object
 from paperless_testing.samples import MULTI_PAGE_DIGITAL_PDF
 from paperless_testing.samples import MULTI_PAGE_IMAGES_PDF
 from paperless_testing.samples import SIMPLE_DIGITAL_PDF
+
+if TYPE_CHECKING:
+    from django.core.files.storage import Storage
+    from pytest_django.fixtures import Settings
+    from pytest_mock import MockerFixture
 
 
 class _BaseNewStyleParser:
@@ -836,7 +845,7 @@ class TestConsumer(
 
         self._assert_first_last_send_progress(last_status="FAILED")
 
-    @mock.patch("documents.consumer.ConsumerPlugin._write")
+    @mock.patch("documents.consumer.media_storage.copy")
     def testPostSaveError(self, m) -> None:
         filename = self.get_test_file()
         m.side_effect = OSError("NO.")
@@ -1945,3 +1954,90 @@ class TestBarcodeApplyDetectedASN(TestCase):
 
         plugin._apply_detected_asn(123)
         self.assertEqual(plugin.metadata.asn, 123)
+
+
+@pytest.mark.django_db
+class TestConsumerRemoteMedia(DirectoriesMixin, GetConsumerMixin):
+    @pytest.fixture(autouse=True)
+    def _dummy_parser(self, mocker: "MockerFixture") -> None:
+        mocker.patch(
+            "documents.consumer.get_parser_registry",
+        ).return_value.get_parser_for_file.return_value = DummyParser
+
+    def _consume(self) -> Document:
+        filename = self.dirs.scratch_dir / "sample.pdf"
+        shutil.copy(SIMPLE_DIGITAL_PDF, filename)
+        with self.get_consumer(filename) as consumer:
+            consumer.run()
+        return Document.objects.get()
+
+    @override_settings(ARCHIVE_FILE_GENERATION="always")
+    def test_files_are_stored(self, remote_media: "Storage") -> None:
+        """
+        GIVEN:
+            - A media storage
+        WHEN:
+            - A document is consumed
+        THEN:
+            - Original, archive version and thumbnail are stored, not on disk
+            - The checksums match the stored files
+        """
+        document = self._consume()
+
+        assert remote_media.exists("documents/originals/0000001.pdf")
+        assert remote_media.exists("documents/archive/0000001.pdf")
+        assert remote_media.exists("documents/thumbnails/0000001.webp")
+        assert not document.source_path.exists()
+        assert media_storage.checksum(document.source_path) == document.checksum
+        assert (
+            media_storage.checksum(document.archive_path) == document.archive_checksum
+        )
+
+    @override_settings(ARCHIVE_FILE_GENERATION="always")
+    def test_unique_filename_checks_the_storage(self, remote_media: "Storage") -> None:
+        """
+        GIVEN:
+            - A stored file at the name the next document would get
+        WHEN:
+            - A document is consumed
+        THEN:
+            - It gets another name and the stored file is kept
+        """
+        remote_media.save("documents/originals/0000001.pdf", ContentFile(b"other"))
+
+        document = self._consume()
+
+        assert document.filename == "0000001_01.pdf"
+        with remote_media.open("documents/originals/0000001.pdf") as f:
+            assert f.read() == b"other"
+
+    def test_post_consume_script_gets_local_files(
+        self,
+        remote_media: "Storage",
+        mocker: "MockerFixture",
+        settings: "Settings",
+    ) -> None:
+        """
+        GIVEN:
+            - A media storage and a post-consume script
+        WHEN:
+            - A document is consumed
+        THEN:
+            - The script gets paths of local copies of the stored files
+        """
+        script = self.dirs.scratch_dir / "post.sh"
+        script.touch()
+        settings.POST_CONSUME_SCRIPT = script
+        seen: dict[str, bytes] = {}
+
+        def run_script(args, env, logger) -> None:
+            seen["source"] = Path(env["DOCUMENT_SOURCE_PATH"]).read_bytes()
+            seen["thumbnail"] = Path(env["DOCUMENT_THUMBNAIL_PATH"]).read_bytes()
+
+        mocker.patch("documents.consumer.run_subprocess", side_effect=run_script)
+
+        self._consume()
+
+        assert seen["source"] == SIMPLE_DIGITAL_PDF.read_bytes()
+        with remote_media.open("documents/thumbnails/0000001.webp") as f:
+            assert seen["thumbnail"] == f.read()
