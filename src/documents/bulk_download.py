@@ -4,6 +4,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from typing import NoReturn
 
+from documents import media_storage
+
 if TYPE_CHECKING:
     from collections.abc import Callable
     from zipfile import ZipFile
@@ -72,10 +74,14 @@ class BulkArchiveStrategy:
     def add_document(self, doc: Document) -> NoReturn:
         raise NotImplementedError  # pragma: no cover
 
+    def _write(self, path: Path, arcname: Path | str) -> None:
+        with media_storage.local_copy(path) as local:
+            self.zipf.write(local, arcname)
+
 
 class OriginalsOnlyStrategy(BulkArchiveStrategy):
     def add_document(self, doc: Document) -> None:
-        self.zipf.write(doc.source_path, self.make_unique_filename(doc))
+        self._write(doc.source_path, self.make_unique_filename(doc))
 
 
 class ArchiveOnlyStrategy(BulkArchiveStrategy):
@@ -83,12 +89,12 @@ class ArchiveOnlyStrategy(BulkArchiveStrategy):
         if doc.has_archive_version:
             if TYPE_CHECKING:
                 assert doc.archive_path is not None
-            self.zipf.write(
+            self._write(
                 doc.archive_path,
                 self.make_unique_filename(doc, archive=True),
             )
         else:
-            self.zipf.write(doc.source_path, self.make_unique_filename(doc))
+            self._write(doc.source_path, self.make_unique_filename(doc))
 
 
 class OriginalAndArchiveStrategy(BulkArchiveStrategy):
@@ -96,12 +102,12 @@ class OriginalAndArchiveStrategy(BulkArchiveStrategy):
         if doc.has_archive_version:
             if TYPE_CHECKING:
                 assert doc.archive_path is not None
-            self.zipf.write(
+            self._write(
                 doc.archive_path,
                 self.make_unique_filename(doc, archive=True, folder="archive/"),
             )
 
-        self.zipf.write(
+        self._write(
             doc.source_path,
             self.make_unique_filename(doc, folder="originals/"),
         )

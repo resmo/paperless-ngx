@@ -27,6 +27,7 @@ from django.db.models.functions import Length
 from django.db.models.functions import Substr
 from django_softdelete.models import SoftDeleteModel
 
+from documents import media_storage
 from documents.data_models import DocumentSource
 from documents.parsers import get_default_file_extension
 
@@ -555,7 +556,7 @@ class Document(SoftDeleteModel, ModelWithOwner):  # type: ignore[django-manager-
 
     @property
     def source_file(self):
-        return Path(self.source_path).open("rb")
+        return media_storage.open_file(self.source_path)
 
     @property
     def has_archive_version(self) -> bool:
@@ -570,7 +571,7 @@ class Document(SoftDeleteModel, ModelWithOwner):  # type: ignore[django-manager-
 
     @property
     def archive_file(self):
-        return Path(self.archive_path).open("rb")
+        return media_storage.open_file(self.archive_path)
 
     def get_public_filename(
         self,
@@ -618,7 +619,7 @@ class Document(SoftDeleteModel, ModelWithOwner):  # type: ignore[django-manager-
 
     @property
     def thumbnail_file(self):
-        return Path(self.thumbnail_path).open("rb")
+        return media_storage.open_file(self.thumbnail_path)
 
     @property
     def created_date(self):

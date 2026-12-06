@@ -6,6 +6,7 @@ from pathlib import Path
 
 from django.core.mail import EmailMessage
 
+from documents import media_storage
 from documents.media_lock import media_lock
 
 
@@ -56,7 +57,7 @@ def send_email(
             )
             used_filenames.add(filename)
 
-            with attachment.path.open("rb") as f:
+            with media_storage.open_file(attachment.path) as f:
                 content = f.read()
                 if attachment.mime_type == "message/rfc822":
                     # See https://forum.djangoproject.com/t/using-emailmessage-with-an-attached-email-file-crashes-due-to-non-ascii/37981

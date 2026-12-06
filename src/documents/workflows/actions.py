@@ -6,6 +6,7 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.utils import timezone
 
+from documents import media_storage
 from documents.data_models import ConsumableDocument
 from documents.data_models import DocumentMetadataOverrides
 from documents.mail import EmailAttachment
@@ -264,7 +265,7 @@ def execute_webhook_action(
                 )
         files = None
         if action.webhook.include_document:
-            with original_file.open("rb") as f:
+            with media_storage.open_file(original_file) as f:
                 files = {
                     "file": (
                         str(context["filename"])

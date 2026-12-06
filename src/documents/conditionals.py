@@ -1,10 +1,10 @@
-from datetime import UTC
 from datetime import datetime
 
 from django.conf import settings
 from django.core.cache import cache
 from rest_framework.request import Request
 
+from documents import media_storage
 from documents.caching import CACHE_5_MINUTES
 from documents.caching import CACHE_50_MINUTES
 from documents.caching import CLASSIFIER_HASH_KEY
@@ -137,7 +137,7 @@ def thumbnail_last_modified(request: Request, pk: int) -> datetime | None:
         doc = resolve_effective_document_by_pk(pk, request).document
         if doc is None:
             return None
-        if not doc.thumbnail_path.exists():
+        if not media_storage.exists(doc.thumbnail_path):
             return None
         # Use the effective document id for cache key
         doc_key = get_thumbnail_modified_key(doc.id)
@@ -148,10 +148,7 @@ def thumbnail_last_modified(request: Request, pk: int) -> datetime | None:
             return cache_hit
 
         # No cache, get the timestamp and cache the datetime
-        last_modified = datetime.fromtimestamp(
-            doc.thumbnail_path.stat().st_mtime,
-            tz=UTC,
-        )
+        last_modified = media_storage.modified_time(doc.thumbnail_path)
         cache.set(doc_key, last_modified, CACHE_50_MINUTES)
         return last_modified
     except (Document.DoesNotExist, OSError):  # pragma: no cover

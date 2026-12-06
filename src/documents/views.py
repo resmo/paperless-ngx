@@ -106,6 +106,7 @@ from rest_framework.viewsets import ReadOnlyModelViewSet
 from rest_framework.viewsets import ViewSet
 
 from documents import bulk_edit
+from documents import media_storage
 from documents.bulk_download import ArchiveOnlyStrategy
 from documents.bulk_download import OriginalAndArchiveStrategy
 from documents.bulk_download import OriginalsOnlyStrategy
@@ -1469,7 +1470,7 @@ class DocumentViewSet(
         )
 
     def get_metadata(self, file, mime_type):
-        if not Path(file).is_file():
+        if not media_storage.exists(file):
             return None
 
         parser_class = get_parser_registry().get_parser_for_file(
@@ -1479,8 +1480,8 @@ class DocumentViewSet(
         )
         if parser_class:
             try:
-                with parser_class() as parser:
-                    return parser.extract_metadata(file, mime_type)
+                with parser_class() as parser, media_storage.local_copy(file) as path:
+                    return parser.extract_metadata(path, mime_type)
             except Exception:  # pragma: no cover
                 logger.exception(f"Issue getting metadata for {file}")
                 return []
@@ -1489,8 +1490,8 @@ class DocumentViewSet(
             return []
 
     def get_filesize(self, filename):
-        if Path(filename).is_file():
-            return Path(filename).stat().st_size
+        if media_storage.exists(filename):
+            return media_storage.size(filename)
         return None
 
     @action(methods=["get"], detail=True, filter_backends=[])
