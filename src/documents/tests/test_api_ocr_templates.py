@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 from typing import Any
 
 import pytest
+from django.core.files.base import ContentFile
 from django.db import IntegrityError
 from django.utils import timezone
 from PIL import Image
@@ -43,6 +44,7 @@ if TYPE_CHECKING:
     from unittest.mock import MagicMock
 
     from django.contrib.auth.models import User
+    from django.core.files.storage import Storage
     from pytest_django.fixtures import DjangoCaptureOnCommitCallbacks
     from pytest_mock import MockerFixture
     from rest_framework.response import Response
@@ -2137,6 +2139,40 @@ class TestDocumentPageImage:
         with Image.open(BytesIO(response.content)) as rendered:
             assert rendered.format == "PNG"
             rendered.verify()
+
+    def test_renders_a_page_of_a_stored_archive(
+        self,
+        preview_client: APIClient,
+        preview_user: User,
+        remote_media: Storage,
+    ) -> None:
+        """
+        GIVEN:
+            - An image upload with its PDF archive version in a media storage
+        WHEN:
+            - Its page image is requested
+        THEN:
+            - The page of the stored archive is rendered
+        """
+        document = DocumentFactory(
+            owner=preview_user,
+            mime_type="image/png",
+            archive_filename="archived-image.pdf",
+            page_count=1,
+        )
+        pdf = BytesIO()
+        with Image.new("RGB", (100, 100), "white") as image:
+            image.save(pdf, format="PDF")
+        remote_media.save(
+            "documents/archive/archived-image.pdf",
+            ContentFile(pdf.getvalue()),
+        )
+
+        response = preview_client.get(preview_url(document))
+
+        assert response.status_code == status.HTTP_200_OK
+        with Image.open(BytesIO(response.content)) as rendered:
+            assert rendered.format == "PNG"
 
     def test_renders_the_requested_pdf_page(
         self,

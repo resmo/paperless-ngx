@@ -24,6 +24,7 @@ from django.db.models import When
 from django.db.models.functions import Coalesce
 from django.utils import timezone
 
+from documents import media_storage
 from documents import pdf_ops
 from documents.data_models import ConsumableDocument
 from documents.data_models import DocumentMetadataOverrides
@@ -557,7 +558,8 @@ def rotate(
                 Path(tempfile.mkdtemp(dir=settings.SCRATCH_DIR))
                 / f"{pair.root_doc.id}_rotated.pdf"
             )
-            pdf_ops.rotate_pdf(pair.source_doc.source_path, filepath, degrees)
+            with media_storage.local_copy(pair.source_doc.source_path) as source_path:
+                pdf_ops.rotate_pdf(source_path, filepath, degrees)
 
             # Preserve metadata/permissions via overrides; mark as new version
             overrides = DocumentMetadataOverrides().from_document(pair.root_doc)
@@ -622,11 +624,12 @@ def merge(
                     and pair.source_doc.mime_type != "application/pdf"
                     else None
                 )
-                merger.add(
+                with media_storage.local_copy(
                     archive_path
                     if archive_path is not None
                     else pair.source_doc.source_path,
-                )
+                ) as source_path:
+                    merger.add(source_path)
                 affected_docs.append(doc.id)
                 if handoff_asn is None and doc.archive_serial_number is not None:
                     handoff_asn = doc.archive_serial_number
@@ -848,7 +851,8 @@ def split(
             )
             for split_doc in pages
         ]
-        filepaths = pdf_ops.build_pdfs(pair.source_doc.source_path, outputs)
+        with media_storage.local_copy(pair.source_doc.source_path) as source_path:
+            filepaths = pdf_ops.build_pdfs(source_path, outputs)
 
         for idx, (split_doc, filepath) in enumerate(
             zip(pages, filepaths, strict=True),
@@ -919,7 +923,8 @@ def delete_pages(
             Path(tempfile.mkdtemp(dir=settings.SCRATCH_DIR))
             / f"{pair.root_doc.id}_pages_deleted.pdf"
         )
-        pdf_ops.remove_pages(pair.source_doc.source_path, filepath, pages)
+        with media_storage.local_copy(pair.source_doc.source_path) as source_path:
+            pdf_ops.remove_pages(source_path, filepath, pages)
 
         overrides = DocumentMetadataOverrides().from_document(pair.root_doc)
         if user is not None:
@@ -982,15 +987,16 @@ def edit_pdf(
 
         if update_document:
             # Create a new version from the edited PDF rather than replacing in-place
-            (filepath,) = pdf_ops.build_pdfs(
-                pair.source_doc.source_path,
-                [
-                    (
-                        page_specs[0],
-                        partial(_scratch_path, f"{pair.root_doc.id}_edited.pdf"),
-                    ),
-                ],
-            )
+            with media_storage.local_copy(pair.source_doc.source_path) as source_path:
+                (filepath,) = pdf_ops.build_pdfs(
+                    source_path,
+                    [
+                        (
+                            page_specs[0],
+                            partial(_scratch_path, f"{pair.root_doc.id}_edited.pdf"),
+                        ),
+                    ],
+                )
             overrides = (
                 DocumentMetadataOverrides().from_document(pair.root_doc)
                 if include_metadata
@@ -1011,19 +1017,20 @@ def edit_pdf(
                 headers={"trigger_source": trigger_source},
             )
         else:
-            version_filepaths = pdf_ops.build_pdfs(
-                pair.source_doc.source_path,
-                [
-                    (
-                        specs,
-                        partial(
-                            _scratch_path,
-                            f"{pair.root_doc.id}_edit_{idx}.pdf",
-                        ),
-                    )
-                    for idx, specs in enumerate(page_specs, start=1)
-                ],
-            )
+            with media_storage.local_copy(pair.source_doc.source_path) as source_path:
+                version_filepaths = pdf_ops.build_pdfs(
+                    source_path,
+                    [
+                        (
+                            specs,
+                            partial(
+                                _scratch_path,
+                                f"{pair.root_doc.id}_edit_{idx}.pdf",
+                            ),
+                        )
+                        for idx, specs in enumerate(page_specs, start=1)
+                    ],
+                )
             consume_tasks = []
             overrides = (
                 DocumentMetadataOverrides().from_document(pair.root_doc)
@@ -1096,23 +1103,22 @@ def remove_password(
             )
             # The caller may supply an explicit source path (e.g. the staged
             # file during consumption, before source_path is populated).
-            source_path = (source_paths_by_id or {}).get(
-                doc.id,
-                pair.source_doc.source_path,
-            )
-            if not pdf_ops.needs_decrypt(source_path):
-                logger.info(
-                    "Skipping password removal for document %s because the "
-                    "source PDF is not encrypted",
-                    pair.root_doc.id,
-                )
-                continue
+            with media_storage.local_copy(
+                (source_paths_by_id or {}).get(doc.id, pair.source_doc.source_path),
+            ) as source_path:
+                if not pdf_ops.needs_decrypt(source_path):
+                    logger.info(
+                        "Skipping password removal for document %s because the "
+                        "source PDF is not encrypted",
+                        pair.root_doc.id,
+                    )
+                    continue
 
-            filepath = pdf_ops.decrypt_pdf(
-                source_path,
-                partial(_scratch_path, f"{pair.root_doc.id}_unprotected.pdf"),
-                password,
-            )
+                filepath = pdf_ops.decrypt_pdf(
+                    source_path,
+                    partial(_scratch_path, f"{pair.root_doc.id}_unprotected.pdf"),
+                    password,
+                )
 
             if update_document:
                 # Create a new version rather than modifying the root/original in place.

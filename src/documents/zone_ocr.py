@@ -8,6 +8,7 @@ import string
 import subprocess
 import tempfile
 import unicodedata
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date
 from datetime import datetime
@@ -36,6 +37,7 @@ from django.utils import timezone
 from PIL import Image
 from PIL import ImageOps
 
+from documents import media_storage
 from documents.matching import matches
 from documents.models import CustomField
 from documents.models import CustomFieldInstance
@@ -117,15 +119,15 @@ class ZoneSourceFile:
 
 def resolve_zone_source(document: Document) -> ZoneSourceFile | None:
     """
-    Pick the stored file zone OCR reads: the archive PDF when it exists on disk,
+    Pick the stored file zone OCR reads: the archive PDF when it exists,
     else the source file when it exists, else None.
     """
     if document.has_archive_version:
         archive_path = document.archive_path
-        if archive_path is not None and archive_path.is_file():
+        if archive_path is not None and media_storage.exists(archive_path):
             return ZoneSourceFile(path=archive_path, is_image=False)
     source_path = document.source_path
-    if source_path.is_file():
+    if media_storage.exists(source_path):
         return ZoneSourceFile(
             path=source_path,
             is_image=document.mime_type.startswith("image/"),
@@ -292,13 +294,16 @@ def run_zone_extraction(
 
     label = f"document {document.pk}"
     source = resolve_zone_source(document)
-    plans = plan_zone_extraction(
-        source.path if source else None,
-        document.page_count,
-        templates,
-        label=label,
-        is_image=source.is_image if source else False,
-    )
+    with (
+        media_storage.local_copy(source.path) if source else nullcontext()
+    ) as source_path:
+        plans = plan_zone_extraction(
+            source_path,
+            document.page_count,
+            templates,
+            label=label,
+            is_image=source.is_image if source else False,
+        )
     results = apply_zone_plans(get_root_document(document), plans, label=label)
     if zone_results_written(results):
         Document.objects.filter(pk=get_root_document(document).pk).update(

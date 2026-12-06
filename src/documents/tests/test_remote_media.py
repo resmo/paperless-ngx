@@ -10,18 +10,24 @@ import io
 import zipfile
 from typing import TYPE_CHECKING
 
+import pikepdf
 import pytest
 from django.core.files.base import ContentFile
 
+from documents import bulk_edit
+from documents import tasks
 from documents.file_moves import move_files_for_document
+from documents.management.commands.document_thumbnails import _process_document
 from documents.models import Document
 from documents.tasks import empty_trash
+from documents.tests.test_consumer import CopyParser
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from django.core.files.storage import Storage
     from pytest_django.fixtures import Settings
+    from pytest_mock import MockerFixture
     from rest_framework.test import APIClient
 
 
@@ -227,3 +233,80 @@ class TestDeleteFiles:
 
         assert (tmp_path / "trash" / "0000001.pdf").read_bytes() == original
         assert remote_media.listdir("documents/originals") == ([], [])
+
+
+@pytest.mark.django_db
+class TestProcessFiles:
+    def test_reprocess(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+        settings: Settings,
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - A document with its files stored, whose move to a new directory
+              has not run yet
+        WHEN:
+            - It is reprocessed by a parser making the original its archive
+        THEN:
+            - The parser read the stored original
+            - The new archive is stored at the new name, the old one is gone
+            - A new thumbnail is stored
+        """
+        settings.FILENAME_FORMAT = "new/{title}"
+        settings.ARCHIVE_FILE_GENERATION = "always"
+        mocker.patch(
+            "documents.tasks.get_parser_registry",
+        ).return_value.get_parser_for_file.return_value = CopyParser
+        remote_media.delete("documents/thumbnails/0000001.webp")
+
+        tasks.update_document_content_maybe_archive_file(remote_sample_doc.pk)
+
+        remote_sample_doc.refresh_from_db()
+        assert remote_sample_doc.content == "The text"
+        assert remote_sample_doc.archive_filename == "new/0000001.pdf"
+        assert remote_sample_doc.archive_checksum == remote_sample_doc.checksum
+        assert remote_media.listdir("documents/archive") == (["new"], [])
+        assert remote_media.exists("documents/thumbnails/0000001.webp")
+
+    def test_regenerate_thumbnail(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+    ):
+        """
+        GIVEN:
+            - A document with its files stored
+        WHEN:
+            - Its thumbnail is regenerated
+        THEN:
+            - The new thumbnail is stored
+        """
+        remote_media.delete("documents/thumbnails/0000001.webp")
+
+        _process_document(remote_sample_doc.pk)
+
+        assert remote_media.size("documents/thumbnails/0000001.webp") > 0
+
+    def test_rotate(
+        self,
+        remote_sample_doc: Document,
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - A document with its original stored
+        WHEN:
+            - It is rotated
+        THEN:
+            - A rotated PDF of the stored original is queued as a new version
+        """
+        consume = mocker.patch("documents.tasks.consume_file.apply_async")
+
+        bulk_edit.rotate([remote_sample_doc.pk], 90)
+
+        rotated = consume.call_args.kwargs["kwargs"]["input_doc"].original_file
+        with pikepdf.open(rotated) as pdf:
+            assert pdf.pages[0].obj.get("/Rotate") == 90

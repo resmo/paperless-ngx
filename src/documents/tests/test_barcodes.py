@@ -1476,7 +1476,9 @@ class TestBarcodeValues:
         document = consume_sample("barcode-qr-url.pdf")
         settings.CONSUMER_STORE_BARCODE_VALUES = False
 
-        assert tasks._read_barcodes_for_reprocess(document) is None
+        assert (
+            tasks._read_barcodes_for_reprocess(document, document.source_path) is None
+        )
 
     def test_consume_version_stores_own_values(
         self,

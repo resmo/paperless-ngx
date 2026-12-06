@@ -6111,16 +6111,16 @@ class OcrTemplateViewSet(BulkPermissionMixin, PassUserMixin, ModelViewSet[OcrTem
         source = resolve_zone_source(file_doc)
         if source is None:
             raise Http404("Document file not found")
-        doc_path = source.path
 
         if source.is_image:
-            return HttpResponse(
-                doc_path.read_bytes(),
-                content_type=file_doc.mime_type,
-            )
+            with media_storage.open_file(source.path) as f:
+                return HttpResponse(f.read(), content_type=file_doc.mime_type)
 
         settings.SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=settings.SCRATCH_DIR) as tmp_dir:
+        with (
+            tempfile.TemporaryDirectory(dir=settings.SCRATCH_DIR) as tmp_dir,
+            media_storage.local_copy(source.path) as doc_path,
+        ):
             rendered = Path(tmp_dir) / "page.png"
             try:
                 rasterize_pdf_page_to_png(
@@ -6177,14 +6177,15 @@ class OcrTemplateViewSet(BulkPermissionMixin, PassUserMixin, ModelViewSet[OcrTem
 
         zone = OcrTemplateZone(**serializer.validated_data["zone"])
 
-        result = extract_zone_preview(
-            source.path,
-            zone,
-            zone.zone_source_width or 0,
-            zone.zone_source_height or 0,
-            file_doc.page_count,
-            is_image=source.is_image,
-        )
+        with media_storage.local_copy(source.path) as source_path:
+            result = extract_zone_preview(
+                source_path,
+                zone,
+                zone.zone_source_width or 0,
+                zone.zone_source_height or 0,
+                file_doc.page_count,
+                is_image=source.is_image,
+            )
 
         regex_match = None
         if zone.validation_regex and result.value is not None:

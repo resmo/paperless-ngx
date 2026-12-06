@@ -1,6 +1,6 @@
 import logging
-import shutil
 
+from documents import media_storage
 from documents.management.commands.base import PaperlessCommand
 from documents.models import Document
 from paperless.parsers.registry import get_parser_registry
@@ -24,9 +24,12 @@ def _process_document(doc_id: int) -> None:
         )
         return
 
-    with parser_class() as parser:
-        thumb = parser.get_thumbnail(document.source_path, document.mime_type)
-        shutil.move(thumb, document.thumbnail_path)
+    with (
+        parser_class() as parser,
+        media_storage.local_copy(document.source_path) as source_path,
+    ):
+        thumb = parser.get_thumbnail(source_path, document.mime_type)
+        media_storage.move(thumb, document.thumbnail_path)
 
 
 class Command(PaperlessCommand):

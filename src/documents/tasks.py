@@ -20,6 +20,7 @@ from django.db import transaction
 from django.db.models.signals import post_save
 from django.utils import timezone
 
+from documents import media_storage
 from documents import sanity_checker
 from documents.barcodes import BarcodePlugin
 from documents.barcodes import read_barcode_values
@@ -41,7 +42,6 @@ from documents.data_models import ConsumeFileSuccessResult
 from documents.data_models import DocumentMetadataOverrides
 from documents.data_models import StoredBarcode
 from documents.double_sided import CollatePlugin
-from documents.file_handling import create_source_path_directory
 from documents.file_handling import delete_empty_directories
 from documents.file_handling import generate_unique_filename
 from documents.matching import prefilter_documents_by_workflowtrigger
@@ -373,7 +373,10 @@ def bulk_update_documents(document_ids) -> None:
         )
 
 
-def _read_barcodes_for_reprocess(document: Document) -> list[StoredBarcode] | None:
+def _read_barcodes_for_reprocess(
+    document: Document,
+    source_path: Path,
+) -> list[StoredBarcode] | None:
     """
     Reads the barcodes of the original again, e.g. for documents consumed
     before storing them was enabled. Returns None if they should be left as
@@ -386,7 +389,7 @@ def _read_barcodes_for_reprocess(document: Document) -> list[StoredBarcode] | No
     try:
         with TemporaryDirectory(dir=settings.SCRATCH_DIR) as tmpdir:
             return read_barcode_values(
-                document.source_path,
+                source_path,
                 document.mime_type,
                 barcode_settings,
                 Path(tmpdir),
@@ -431,20 +434,21 @@ def update_document_content_maybe_archive_file(
         parser.configure(ParserContext())
 
         try:
-            produce_archive = should_produce_archive(
-                parser,
-                mime_type,
-                document.source_path,
-            )
-            parser.parse(
-                document.source_path,
-                mime_type,
-                produce_archive=produce_archive,
-            )
+            with media_storage.local_copy(document.source_path) as source_path:
+                produce_archive = should_produce_archive(
+                    parser,
+                    mime_type,
+                    source_path,
+                )
+                parser.parse(
+                    source_path,
+                    mime_type,
+                    produce_archive=produce_archive,
+                )
 
-            barcodes = _read_barcodes_for_reprocess(document)
+                barcodes = _read_barcodes_for_reprocess(document, source_path)
 
-            thumbnail = parser.get_thumbnail(document.source_path, mime_type)
+                thumbnail = parser.get_thumbnail(source_path, mime_type)
 
             # media.lock first, then the transaction: never wait on media.lock
             # while this transaction holds the document row. Also keeps the
@@ -518,8 +522,7 @@ def update_document_content_maybe_archive_file(
                     )
 
                 if parser.get_archive_path():
-                    create_source_path_directory(document.archive_path)
-                    shutil.move(parser.get_archive_path(), document.archive_path)
+                    media_storage.move(parser.get_archive_path(), document.archive_path)
                     # A rename that has not been applied yet puts the new archive
                     # at a different path, so the one it replaces must go.
                     replaced_archive_path = oldDocument.archive_path
@@ -527,12 +530,12 @@ def update_document_content_maybe_archive_file(
                         replaced_archive_path is not None
                         and replaced_archive_path != document.archive_path
                     ):
-                        replaced_archive_path.unlink(missing_ok=True)
+                        media_storage.delete(replaced_archive_path)
                         delete_empty_directories(
                             replaced_archive_path.parent,
                             root=settings.ARCHIVE_DIR,
                         )
-                shutil.move(thumbnail, document.thumbnail_path)
+                media_storage.move(thumbnail, document.thumbnail_path)
 
             document.refresh_from_db()
             logger.info(

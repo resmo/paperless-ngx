@@ -70,7 +70,7 @@ class TestMakeThumbnails(DirectoriesMixin, FileSystemAssertsMixin, TestCase):
         self.assertIsFile(get_default_thumbnail())
         self.assertIsFile(self.d3.thumbnail_path)
 
-    @mock.patch("documents.management.commands.document_thumbnails.shutil.move")
+    @mock.patch("documents.management.commands.document_thumbnails.media_storage.move")
     def test_process_document_invalid_mime_type(self, m: mock.Mock) -> None:
         self.d1.mime_type = "asdasdasd"
         self.d1.save()
