@@ -17,6 +17,7 @@ from django.core.files import File
 from django.core.files.base import ContentFile
 from django.core.files.storage import storages
 from django.core.management import call_command
+from django.db import DatabaseError
 
 from documents import bulk_edit
 from documents import tasks
@@ -204,6 +205,73 @@ class TestMoveFiles:
         with remote_media.open("documents/originals/renamed.pdf") as f:
             assert f.read() == b"other"
         assert remote_media.exists("documents/originals/renamed_01.pdf")
+
+    def test_failed_archive_upload_restores_the_original(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+        settings: Settings,
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - A document with its files stored and a filename format
+        WHEN:
+            - Its files are moved and uploading the archive under its new name
+              fails after the original was renamed
+        THEN:
+            - The original is renamed back, both files keep their old names
+              and content, and the database is unchanged
+        """
+        settings.FILENAME_FORMAT = "{title}"
+        Document.objects.filter(pk=remote_sample_doc.pk).update(title="renamed")
+        save = remote_media.save
+
+        def failing_save(name, content, *args, **kwargs):
+            if name == "documents/archive/renamed.pdf":
+                raise RuntimeError("upload failed")
+            return save(name, content, *args, **kwargs)
+
+        mocker.patch.object(remote_media, "save", side_effect=failing_save)
+
+        move_files_for_document(remote_sample_doc.pk)
+
+        remote_sample_doc.refresh_from_db()
+        assert remote_sample_doc.filename == "0000001.pdf"
+        assert remote_sample_doc.archive_filename == "0000001.pdf"
+        assert remote_media.listdir("documents/originals") == ([], ["0000001.pdf"])
+        assert remote_media.listdir("documents/archive") == ([], ["0000001.pdf"])
+        assert not check_sanity().has_error
+
+    def test_database_error_restores_both_files(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+        settings: Settings,
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - A document with its files stored and a filename format
+        WHEN:
+            - Its files are moved and the database update afterwards fails
+        THEN:
+            - Both stored files are renamed back and keep their content
+        """
+        settings.FILENAME_FORMAT = "{title}"
+        Document.objects.filter(pk=remote_sample_doc.pk).update(title="renamed")
+        failing_update = mocker.patch.object(
+            Document.global_objects,
+            "filter",
+            side_effect=DatabaseError("write failed"),
+        )
+
+        move_files_for_document(remote_sample_doc.pk)
+        mocker.stop(failing_update)
+
+        assert remote_media.listdir("documents/originals") == ([], ["0000001.pdf"])
+        assert remote_media.listdir("documents/archive") == ([], ["0000001.pdf"])
+        assert not check_sanity().has_error
 
 
 @pytest.mark.django_db
