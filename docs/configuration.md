@@ -452,12 +452,22 @@ Everything else stays local: the data directory, and in the media root the
 lock file, an uploaded logo and the archives built for share links. The
 webserver and the task workers still need to share these directories.
 
-Files are streamed through Paperless: downloads are not redirected to the
-object storage. Paperless downloads a temporary copy of a file into
-`PAPERLESS_SCRATCH_DIR` whenever a tool needs a local file, for example
-for reprocessing, editing PDFs or the post-consume script. Renaming a file
-(see [`PAPERLESS_FILENAME_FORMAT`](#PAPERLESS_FILENAME_FORMAT)) copies it within
-the bucket and deletes the old object.
+!!! warning
+
+    The lock file in the media root keeps two documents from getting the same
+    file name. If the webserver and the task workers do not share the media
+    root, for example containers on different hosts with their own volumes,
+    two documents can be stored under the same name and one original is lost.
+
+Downloads go through Paperless and are not redirected to the object storage.
+Paperless reads each file from the bucket in full before it sends it,
+buffering files larger than 10 MB in a temporary file. It downloads a
+temporary copy of a file into `PAPERLESS_SCRATCH_DIR` whenever a tool needs a
+local file, for example for reprocessing, editing PDFs, exports or the
+post-consume script. Renaming a file (see
+[`PAPERLESS_FILENAME_FORMAT`](#PAPERLESS_FILENAME_FORMAT)) downloads it and
+uploads it under the new name, so changing the format of a large library takes
+a while.
 
 Objects are named like the files in the media root, for example
 `documents/originals/0000001.pdf`. To move an existing installation, stop
