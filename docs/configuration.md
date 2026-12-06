@@ -381,7 +381,8 @@ consuming documents, editing, and the document exporter.
 
 #### [`PAPERLESS_MEDIA_ROOT=<path>`](#PAPERLESS_MEDIA_ROOT) {#PAPERLESS_MEDIA_ROOT}
 
-: This is where your documents and thumbnails are stored.
+: This is where your documents and thumbnails are stored, unless an
+[object storage](#object-storage) is configured.
 
     You can set this and PAPERLESS_DATA_DIR to the same folder to have
     paperless store all its data within the same volume.
@@ -440,6 +441,73 @@ details.
         maliciously crafted model file could execute arbitrary code when loaded.
 
     Defaults to `PAPERLESS_DATA_DIR/classification_model.pickle`.
+
+## Object storage {#object-storage}
+
+Paperless can store the original files, archived versions and thumbnails of
+your documents in an S3 compatible object storage, such as Amazon S3, MinIO,
+RustFS, Garage or Ceph, instead of in `PAPERLESS_MEDIA_ROOT`.
+
+Everything else stays local: the data directory, and in the media root the
+lock file, an uploaded logo and the archives built for share links. The
+webserver and the task workers still need to share these directories.
+
+Files are streamed through Paperless: downloads are not redirected to the
+object storage. Paperless downloads a temporary copy of a file into
+`PAPERLESS_SCRATCH_DIR` whenever a tool needs a local file, for example
+for reprocessing, editing PDFs or the post-consume script. Renaming a file
+(see [`PAPERLESS_FILENAME_FORMAT`](#PAPERLESS_FILENAME_FORMAT)) copies it within
+the bucket and deletes the old object.
+
+Objects are named like the files in the media root, for example
+`documents/originals/0000001.pdf`. To move an existing installation, stop
+Paperless, copy the folders `documents/originals`, `documents/archive` and
+`documents/thumbnails` of the media root into the bucket (below the prefix,
+if you set one), for example with `rclone copy` or `aws s3 sync`, set the
+options below and start Paperless again. Running the
+[sanity checker](administration.md#sanity-checker) afterwards confirms that
+every file is in place.
+
+#### [`PAPERLESS_S3_BUCKET=<name>`](#PAPERLESS_S3_BUCKET) {#PAPERLESS_S3_BUCKET}
+
+: The bucket to store documents in. Setting it enables the object storage.
+
+    Defaults to unset, which stores documents in the media root.
+
+#### [`PAPERLESS_S3_PREFIX=<prefix>`](#PAPERLESS_S3_PREFIX) {#PAPERLESS_S3_PREFIX}
+
+: A prefix for all object names, to share a bucket with other data.
+
+    Defaults to no prefix.
+
+#### [`PAPERLESS_S3_ENDPOINT_URL=<url>`](#PAPERLESS_S3_ENDPOINT_URL) {#PAPERLESS_S3_ENDPOINT_URL}
+
+: The URL of an S3 compatible service, for example `http://minio:9000`.
+
+    Defaults to Amazon S3.
+
+#### [`PAPERLESS_S3_REGION=<region>`](#PAPERLESS_S3_REGION) {#PAPERLESS_S3_REGION}
+
+: The region of the bucket.
+
+    Defaults to the region of the AWS configuration, if any.
+
+#### [`PAPERLESS_S3_ACCESS_KEY=<key>`](#PAPERLESS_S3_ACCESS_KEY) {#PAPERLESS_S3_ACCESS_KEY}
+
+#### [`PAPERLESS_S3_SECRET_KEY=<key>`](#PAPERLESS_S3_SECRET_KEY) {#PAPERLESS_S3_SECRET_KEY}
+
+: The credentials to access the bucket. They need permission to list, read,
+write and delete objects in it.
+
+    Default to the usual AWS sources, such as the `AWS_ACCESS_KEY_ID` and
+    `AWS_SECRET_ACCESS_KEY` environment variables or an instance role.
+
+#### [`PAPERLESS_S3_ADDRESSING_STYLE=<style>`](#PAPERLESS_S3_ADDRESSING_STYLE) {#PAPERLESS_S3_ADDRESSING_STYLE}
+
+: How the bucket is addressed: `virtual` (`http://bucket.host/`), `path`
+(`http://host/bucket/`) or `auto`. Many self-hosted services need `path`.
+
+    Defaults to `auto`.
 
 ## Logging
 
