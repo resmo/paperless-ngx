@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import io
 import zipfile
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pikepdf
 import pytest
+from django.core.files import File
 from django.core.files.base import ContentFile
 from django.core.files.storage import storages
 from django.core.management import call_command
@@ -24,14 +26,28 @@ from documents.models import Document
 from documents.sanity_checker import check_sanity
 from documents.tasks import empty_trash
 from documents.tests.test_consumer import CopyParser
+from documents.utils import compute_checksum
+from paperless_testing.factories import DocumentFactory
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from django.core.files.storage import Storage
     from pytest_django.fixtures import Settings
     from pytest_mock import MockerFixture
     from rest_framework.test import APIClient
+
+
+def _stored_pdf(remote_media: Storage, pk: int, sample: Path) -> Document:
+    """A PDF document whose original, a copy of sample, is stored."""
+    filename = f"{pk:07}.pdf"
+    with sample.open("rb") as f:
+        remote_media.save(f"documents/originals/{filename}", File(f))
+    return DocumentFactory(
+        pk=pk,
+        title=f"document {pk}",
+        checksum=compute_checksum(sample),
+        filename=filename,
+        mime_type="application/pdf",
+    )
 
 
 @pytest.mark.django_db
@@ -313,6 +329,82 @@ class TestProcessFiles:
         rotated = consume.call_args.kwargs["kwargs"]["input_doc"].original_file
         with pikepdf.open(rotated) as pdf:
             assert pdf.pages[0].obj.get("/Rotate") == 90
+
+    def test_merge(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+        multi_page_digital_pdf_file: Path,
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - A one page and a three page document with their originals stored
+        WHEN:
+            - They are merged
+        THEN:
+            - A PDF with the pages of both stored originals is queued
+        """
+        other = _stored_pdf(remote_media, 2, multi_page_digital_pdf_file)
+        consume = mocker.patch("documents.tasks.consume_file.s")
+
+        bulk_edit.merge([remote_sample_doc.pk, other.pk])
+
+        merged = consume.call_args.kwargs["input_doc"].original_file
+        with pikepdf.open(merged) as pdf:
+            assert len(pdf.pages) == 4
+
+    def test_split(
+        self,
+        remote_media: Storage,
+        multi_page_digital_pdf_file: Path,
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - A three page document with its original stored
+        WHEN:
+            - It is split after the second page
+        THEN:
+            - Two PDFs with the pages of the stored original are queued
+        """
+        document = _stored_pdf(remote_media, 2, multi_page_digital_pdf_file)
+        consume = mocker.patch("documents.tasks.consume_file.s")
+        mocker.patch("documents.bulk_edit.group")
+
+        bulk_edit.split([document.pk], [[1, 2], [3]])
+
+        page_counts = []
+        for call in consume.call_args_list:
+            with pikepdf.open(call.kwargs["input_doc"].original_file) as pdf:
+                page_counts.append(len(pdf.pages))
+        assert page_counts == [2, 1]
+
+    def test_remove_password(
+        self,
+        remote_media: Storage,
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - A document with its password protected original stored
+        WHEN:
+            - Its password is removed
+        THEN:
+            - An unprotected PDF of the stored original is queued as a new version
+        """
+        document = _stored_pdf(
+            remote_media,
+            2,
+            Path(__file__).parent / "samples" / "password-is-test.pdf",
+        )
+        consume = mocker.patch("documents.tasks.consume_file.apply_async")
+
+        bulk_edit.remove_password([document.pk], password="test", update_document=True)
+
+        unprotected = consume.call_args.kwargs["kwargs"]["input_doc"].original_file
+        with pikepdf.open(unprotected) as pdf:
+            assert not pdf.is_encrypted
 
 
 @pytest.mark.django_db
