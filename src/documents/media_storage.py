@@ -11,6 +11,7 @@ path, such as a file in SCRATCH_DIR or EMPTY_TRASH_DIR, is always a local file.
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import tempfile
 from contextlib import contextmanager
@@ -111,7 +112,8 @@ def checksum(path: Path) -> str:
 def local_copy(path: Path) -> Iterator[Path]:
     """
     A local file with the content of path, for tools that need one: path itself
-    when it is local, else a temporary download with the same file name.
+    when it is local, else a temporary download with the same file name and
+    modification time.
     """
     name = _name(path)
     if name is None:
@@ -126,6 +128,8 @@ def local_copy(path: Path) -> Iterator[Path]:
             local.open("wb") as dst,
         ):
             shutil.copyfileobj(src, dst)
+        mtime = modified_time(path).timestamp()
+        os.utime(local, (mtime, mtime))
         yield local
 
 

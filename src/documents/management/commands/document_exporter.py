@@ -21,7 +21,6 @@ from django.utils import timezone
 from guardian.models import GroupObjectPermission
 from guardian.models import UserObjectPermission
 
-from documents import media_storage
 from documents.media_lock import media_lock
 
 if TYPE_CHECKING:
@@ -590,18 +589,19 @@ class Command(CryptMixin, PaperlessCommand):
         """
         Hands the document's files to the sink (original, thumbnail, archive).
         """
-        with media_storage.local_copy(document.source_path) as path:
-            sink.add_file(path, original_arc, checksum=document.checksum)
+        sink.add_file(document.source_path, original_arc, checksum=document.checksum)
 
         if thumbnail_arc:
-            with media_storage.local_copy(document.thumbnail_path) as path:
-                sink.add_file(path, thumbnail_arc)
+            sink.add_file(document.thumbnail_path, thumbnail_arc)
 
         if archive_arc:
             if TYPE_CHECKING:
                 assert isinstance(document.archive_path, Path)
-            with media_storage.local_copy(document.archive_path) as path:
-                sink.add_file(path, archive_arc, checksum=document.archive_checksum)
+            sink.add_file(
+                document.archive_path,
+                archive_arc,
+                checksum=document.archive_checksum,
+            )
 
     def generate_share_link_bundle_target(
         self,

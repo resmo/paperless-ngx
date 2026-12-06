@@ -10,6 +10,8 @@ import tempfile
 import zipfile
 from contextlib import AbstractContextManager
 from contextlib import contextmanager
+from datetime import UTC
+from datetime import datetime
 from pathlib import Path
 from pathlib import PurePosixPath
 from typing import TYPE_CHECKING
@@ -17,6 +19,7 @@ from typing import TYPE_CHECKING
 from django.conf import settings
 from django.core.serializers.json import DjangoJSONEncoder
 
+from documents import media_storage
 from documents.file_handling import delete_empty_directories
 from documents.utils import compute_checksum
 from documents.utils import copy_file_with_basic_stats
@@ -149,21 +152,26 @@ class DirectoryExportSink(ExportSink):
         target = (self._target / arcname).resolve()
         self._snapshot.discard(target)
         perform_copy = False
+        # Compares the stored file, so an unchanged one is not downloaded
         if target.exists():
-            source_stat = source.stat()
             target_stat = target.stat()
             if self._compare_checksums and checksum:
                 perform_copy = compute_checksum(target) != checksum
             elif (
-                source_stat.st_mtime != target_stat.st_mtime
-                or source_stat.st_size != target_stat.st_size
+                media_storage.modified_time(source)
+                != datetime.fromtimestamp(
+                    target_stat.st_mtime,
+                    tz=UTC,
+                )
+                or media_storage.size(source) != target_stat.st_size
             ):
                 perform_copy = True
         else:
             perform_copy = True
         if perform_copy:
             target.parent.mkdir(parents=True, exist_ok=True)
-            copy_file_with_basic_stats(source, target)
+            with media_storage.local_copy(source) as local:
+                copy_file_with_basic_stats(local, target)
 
     @staticmethod
     def _content_unchanged(target: Path, new_bytes: bytes) -> bool:
@@ -301,7 +309,8 @@ class ZipExportSink(ExportSink):
     ) -> None:
         assert self._zip is not None
         self._ensure_dirs(arcname)
-        self._zip.write(source, arcname=arcname)
+        with media_storage.local_copy(source) as local:
+            self._zip.write(local, arcname=arcname)
 
     def add_json(self, content: list | dict, arcname: str) -> None:
         assert self._zip is not None

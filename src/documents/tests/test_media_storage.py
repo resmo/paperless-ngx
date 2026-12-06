@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import UTC
+from datetime import datetime
 from typing import TYPE_CHECKING
 
 import pytest
@@ -146,7 +148,8 @@ class TestRemoteMedia:
         WHEN:
             - A local copy is requested
         THEN:
-            - A file with the same name and content exists in SCRATCH_DIR
+            - A file with the same name, content and modification time exists
+              in SCRATCH_DIR
             - It is removed afterwards
         """
         remote_media.save("documents/originals/doc.pdf", ContentFile(b"content"))
@@ -155,6 +158,10 @@ class TestRemoteMedia:
             assert f.name == "doc.pdf"
             assert f.is_relative_to(paperless_dirs.scratch_dir)
             assert f.read_bytes() == b"content"
+            assert datetime.fromtimestamp(
+                f.stat().st_mtime,
+                tz=UTC,
+            ) == remote_media.get_modified_time("documents/originals/doc.pdf")
 
         assert not f.exists()
 

@@ -6,13 +6,17 @@ from pathlib import Path
 
 import pytest
 import pytest_mock
+from django.core.files.base import ContentFile
+from django.core.files.storage import Storage
 from pytest_django.fixtures import Settings
 
+from documents import media_storage
 from documents.export.sinks import DirectoryExportSink
 from documents.export.sinks import ExportSink
 from documents.export.sinks import StreamingManifestWriter
 from documents.export.sinks import ZipExportSink
 from documents.export.sinks import _dumps
+from paperless_testing.dirs import PaperlessDirs
 
 
 @pytest.fixture()
@@ -274,6 +278,45 @@ class TestDirectoryExportSink:
         ) as sink:
             sink.add_file(source_file, "originals/doc.pdf")
         assert stale.exists()
+
+
+class TestDirectoryExportSinkRemoteMedia:
+    def test_add_file_downloads_only_changed_stored_files(
+        self,
+        tmp_path: Path,
+        paperless_dirs: PaperlessDirs,
+        remote_media: Storage,
+        mocker: pytest_mock.MockerFixture,
+    ) -> None:
+        """
+        GIVEN:
+            - A stored original, exported once
+        WHEN:
+            - It is exported again, then again after it changed
+        THEN:
+            - The unchanged file is not downloaded, the changed one is copied
+        """
+        remote_media.save("documents/originals/doc.pdf", ContentFile(b"old"))
+        source: Path = paperless_dirs.originals_dir / "doc.pdf"
+        target: Path = tmp_path / "out"
+
+        def export() -> None:
+            with DirectoryExportSink(
+                target,
+                compare_checksums=False,
+                compare_json=False,
+                delete=False,
+            ) as sink:
+                sink.add_file(source, "originals/doc.pdf")
+
+        export()
+        download = mocker.spy(media_storage, "local_copy")
+        export()
+        download.assert_not_called()
+
+        remote_media.save("documents/originals/doc.pdf", ContentFile(b"changed"))
+        export()
+        assert (target / "originals" / "doc.pdf").read_bytes() == b"changed"
 
 
 class TestZipExportSink:
