@@ -11,12 +11,15 @@ import zipfile
 from typing import TYPE_CHECKING
 
 import pytest
+from django.core.files.base import ContentFile
+
+from documents.file_moves import move_files_for_document
+from documents.models import Document
 
 if TYPE_CHECKING:
     from django.core.files.storage import Storage
+    from pytest_django.fixtures import Settings
     from rest_framework.test import APIClient
-
-    from documents.models import Document
 
 
 @pytest.mark.django_db
@@ -119,3 +122,57 @@ class TestServeFiles:
         assert response.status_code == 200
         with zipfile.ZipFile(io.BytesIO(b"".join(response.streaming_content))) as z:
             assert len(z.namelist()) == 2
+
+
+@pytest.mark.django_db
+class TestMoveFiles:
+    def test_rename(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+        settings: Settings,
+    ):
+        """
+        GIVEN:
+            - A document with its files stored and a filename format
+        WHEN:
+            - Its title changes and its files are moved
+        THEN:
+            - The stored files are renamed
+        """
+        settings.FILENAME_FORMAT = "{title}"
+        Document.objects.filter(pk=remote_sample_doc.pk).update(title="renamed")
+
+        move_files_for_document(remote_sample_doc.pk)
+
+        remote_sample_doc.refresh_from_db()
+        assert remote_sample_doc.filename == "renamed.pdf"
+        assert remote_sample_doc.archive_filename == "renamed.pdf"
+        assert remote_media.listdir("documents/originals") == ([], ["renamed.pdf"])
+        assert remote_media.listdir("documents/archive") == ([], ["renamed.pdf"])
+
+    def test_rename_to_a_taken_name(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+        settings: Settings,
+    ):
+        """
+        GIVEN:
+            - A stored file at the name the document's original would get
+        WHEN:
+            - The document's files are moved
+        THEN:
+            - The original gets a unique name and the other file is kept
+        """
+        settings.FILENAME_FORMAT = "{title}"
+        remote_media.save("documents/originals/renamed.pdf", ContentFile(b"other"))
+        Document.objects.filter(pk=remote_sample_doc.pk).update(title="renamed")
+
+        move_files_for_document(remote_sample_doc.pk)
+
+        remote_sample_doc.refresh_from_db()
+        assert remote_sample_doc.filename == "renamed_01.pdf"
+        with remote_media.open("documents/originals/renamed.pdf") as f:
+            assert f.read() == b"other"
+        assert remote_media.exists("documents/originals/renamed_01.pdf")

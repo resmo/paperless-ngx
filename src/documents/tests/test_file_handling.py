@@ -657,7 +657,7 @@ class TestFileHandling(DirectoriesMixin, FileSystemAssertsMixin, TestCase):
 
     @override_settings(FILENAME_FORMAT="{title}")
     @mock.patch("documents.file_moves.Document.global_objects.filter")
-    @mock.patch("documents.file_moves.shutil.move")
+    @mock.patch("documents.file_moves.media_storage.move")
     def test_no_move_only_save(self, mock_move, mock_filter) -> None:
         """
         GIVEN:
@@ -881,7 +881,7 @@ class TestFileHandlingWithArchive(DirectoriesMixin, FileSystemAssertsMixin, Test
         self.assertIsFile(doc.archive_path)
 
     @override_settings(FILENAME_FORMAT="{correspondent}/{title}")
-    @mock.patch("documents.signals.handlers.shutil.move")
+    @mock.patch("documents.file_moves.media_storage.move")
     def test_move_archive_error(self, m) -> None:
         def fake_rename(src, dst) -> None:
             if "archive" in str(src):
@@ -932,7 +932,7 @@ class TestFileHandlingWithArchive(DirectoriesMixin, FileSystemAssertsMixin, Test
         self.assertIsFile(doc.archive_path)
 
     @override_settings(FILENAME_FORMAT="{correspondent}/{title}")
-    @mock.patch("documents.signals.handlers.shutil.move")
+    @mock.patch("documents.file_moves.media_storage.move")
     def test_move_file_error(self, m) -> None:
         def fake_rename(src, dst) -> None:
             if "original" in str(src):

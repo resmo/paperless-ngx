@@ -416,7 +416,7 @@ class TestMoveFilesForDocument:
                 return real_move(src, dst)
             raise OSError("disk went away")
 
-        mocker.patch("documents.file_moves.shutil.move", side_effect=flaky_move)
+        mocker.patch("documents.file_moves.media_storage.move", side_effect=flaky_move)
 
         move_files_for_document(document.pk)
 

@@ -16,7 +16,6 @@ its own transaction holds document rows.
 from __future__ import annotations
 
 import logging
-import shutil
 import threading
 from contextlib import asynccontextmanager
 from contextlib import contextmanager
@@ -32,14 +31,13 @@ from django.db import transaction
 from django.utils import timezone
 from filelock import Timeout
 
+from documents import media_storage
 from documents.caching import clear_document_caches
-from documents.file_handling import create_source_path_directory
 from documents.file_handling import delete_empty_directories
 from documents.file_handling import generate_filename
 from documents.file_handling import generate_unique_filename
 from documents.media_lock import media_lock
 from documents.models import Document
-from documents.utils import compute_checksum
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -109,10 +107,10 @@ _active_collector: ContextVar[FileMoveCollector | None] = ContextVar(
 
 
 def _path_matches_checksum(path: Path, checksum: str | None) -> bool:
-    if checksum is None or not path.is_file():
+    if checksum is None or not media_storage.exists(path):
         return False
 
-    return compute_checksum(path) == checksum
+    return media_storage.checksum(path) == checksum
 
 
 def move_files_for_document(pk: int) -> Document | None:
@@ -232,13 +230,13 @@ def _validate_move(
         logger.warning(msg)
         raise CannotMoveFilesException(msg)
 
-    if not old_path.is_file():
+    if not media_storage.exists(old_path):
         # Can't do anything if the old file does not exist anymore.
         msg = f"Document {document!s}: File {old_path} doesn't exist."
         logger.fatal(msg)
         raise CannotMoveFilesException(msg)
 
-    if new_path.is_file():
+    if media_storage.exists(new_path):
         # Can't do anything if the new file already exists. Skip updating file.
         msg = f"Document {document!s}: Cannot rename file since target path {new_path} already exists."
         logger.warning(msg)
@@ -273,9 +271,10 @@ def _move_document_files(document: Document) -> None:
         if candidate_filename == Path(old_filename):
             new_filename = Path(old_filename)
         elif (
-            candidate_source_path.exists() and candidate_source_path != old_source_path
+            media_storage.exists(candidate_source_path)
+            and candidate_source_path != old_source_path
         ):
-            if not old_source_path.is_file() and _path_matches_checksum(
+            if not media_storage.exists(old_source_path) and _path_matches_checksum(
                 candidate_source_path,
                 document.checksum,
             ):
@@ -307,10 +306,12 @@ def _move_document_files(document: Document) -> None:
             if archive_candidate == Path(old_archive_filename):
                 new_archive_filename = Path(old_archive_filename)
             elif (
-                archive_candidate_path.exists()
+                media_storage.exists(archive_candidate_path)
                 and archive_candidate_path != old_archive_path
             ):
-                if not old_archive_path.is_file() and _path_matches_checksum(
+                if not media_storage.exists(
+                    old_archive_path
+                ) and _path_matches_checksum(
                     archive_candidate_path,
                     document.archive_checksum,
                 ):
@@ -353,8 +354,7 @@ def _move_document_files(document: Document) -> None:
                 document.source_path,
                 settings.ORIGINALS_DIR,
             )
-            create_source_path_directory(document.source_path)
-            shutil.move(old_source_path, document.source_path)
+            media_storage.move(old_source_path, document.source_path)
             original_moved = True
 
         if move_archive:
@@ -364,8 +364,7 @@ def _move_document_files(document: Document) -> None:
                 document.archive_path,
                 settings.ARCHIVE_DIR,
             )
-            create_source_path_directory(document.archive_path)
-            shutil.move(old_archive_path, document.archive_path)
+            media_storage.move(old_archive_path, document.archive_path)
             archive_moved = True
 
         # Don't save() here to prevent infinite recursion.
@@ -389,13 +388,13 @@ def _move_document_files(document: Document) -> None:
             # Only undo moves this call made. A refused move leaves a file at
             # the target that is not ours, and moving it back would overwrite
             # the original.
-            if original_moved and document.source_path.is_file():
+            if original_moved and media_storage.exists(document.source_path):
                 logger.info("Restoring previous original path")
-                shutil.move(document.source_path, old_source_path)
+                media_storage.move(document.source_path, old_source_path)
 
-            if archive_moved and document.archive_path.is_file():
+            if archive_moved and media_storage.exists(document.archive_path):
                 logger.info("Restoring previous archive path")
-                shutil.move(document.archive_path, old_archive_path)
+                media_storage.move(document.archive_path, old_archive_path)
 
         except Exception:
             # This is fine, since:
