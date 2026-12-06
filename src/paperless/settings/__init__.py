@@ -18,6 +18,7 @@ from paperless.settings.custom import parse_dateparser_languages
 from paperless.settings.custom import parse_db_settings
 from paperless.settings.custom import parse_hosting_settings
 from paperless.settings.custom import parse_ignore_dates
+from paperless.settings.custom import parse_media_storage
 from paperless.settings.custom import parse_redis_url
 from paperless.settings.parsers import get_bool_from_env
 from paperless.settings.parsers import get_choice_from_env
@@ -247,6 +248,9 @@ STORAGES = {
     },
     "default": {"BACKEND": "django.core.files.storage.FileSystemStorage"},
 }
+_MEDIA_STORAGE = parse_media_storage()
+if _MEDIA_STORAGE is not None:
+    STORAGES["media"] = _MEDIA_STORAGE
 
 _CELERY_REDIS_URL, _CHANNELS_REDIS_URL = parse_redis_url(
     os.getenv("PAPERLESS_REDIS", None),

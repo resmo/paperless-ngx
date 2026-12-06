@@ -12,6 +12,7 @@ from paperless.settings.custom import parse_dateparser_languages
 from paperless.settings.custom import parse_db_settings
 from paperless.settings.custom import parse_hosting_settings
 from paperless.settings.custom import parse_ignore_dates
+from paperless.settings.custom import parse_media_storage
 from paperless.settings.custom import parse_redis_url
 
 
@@ -738,3 +739,52 @@ class TestParseIgnoreDates:
 )
 def test_parse_dateparser_languages(languages: str, expected: list[str]) -> None:
     assert sorted(parse_dateparser_languages(languages)) == sorted(expected)
+
+
+class TestParseMediaStorage:
+    def test_no_bucket_keeps_media_root(self, mocker: MockerFixture) -> None:
+        mocker.patch.dict(os.environ, {}, clear=True)
+
+        assert parse_media_storage() is None
+
+    def test_bucket_configures_s3(self, mocker: MockerFixture) -> None:
+        mocker.patch.dict(
+            os.environ,
+            {
+                "PAPERLESS_S3_BUCKET": "paperless",
+                "PAPERLESS_S3_PREFIX": "media",
+                "PAPERLESS_S3_ENDPOINT_URL": "http://minio:9000",
+                "PAPERLESS_S3_REGION": "eu-central-1",
+                "PAPERLESS_S3_ACCESS_KEY": "key",
+                "PAPERLESS_S3_SECRET_KEY": "secret",
+                "PAPERLESS_S3_ADDRESSING_STYLE": "path",
+            },
+            clear=True,
+        )
+
+        assert parse_media_storage() == {
+            "BACKEND": "storages.backends.s3.S3Storage",
+            "OPTIONS": {
+                "bucket_name": "paperless",
+                "location": "media",
+                "endpoint_url": "http://minio:9000",
+                "region_name": "eu-central-1",
+                "access_key": "key",
+                "secret_key": "secret",
+                "addressing_style": "path",
+                "file_overwrite": True,
+            },
+        }
+
+    def test_invalid_addressing_style(self, mocker: MockerFixture) -> None:
+        mocker.patch.dict(
+            os.environ,
+            {
+                "PAPERLESS_S3_BUCKET": "paperless",
+                "PAPERLESS_S3_ADDRESSING_STYLE": "sideways",
+            },
+            clear=True,
+        )
+
+        with pytest.raises(ValueError, match="PAPERLESS_S3_ADDRESSING_STYLE"):
+            parse_media_storage()

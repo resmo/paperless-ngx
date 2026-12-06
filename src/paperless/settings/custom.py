@@ -29,6 +29,33 @@ def parse_hosting_settings() -> tuple[str | None, str, str, str, str]:
     return script_name, base_url, login_url, login_redirect_url, logout_redirect_url
 
 
+def parse_media_storage() -> dict[str, Any] | None:
+    """
+    The "media" entry of STORAGES, an S3 bucket for originals, archive versions
+    and thumbnails. None keeps them in MEDIA_ROOT.
+    """
+    bucket = os.getenv("PAPERLESS_S3_BUCKET")
+    if not bucket:
+        return None
+    return {
+        "BACKEND": "storages.backends.s3.S3Storage",
+        "OPTIONS": {
+            "bucket_name": bucket,
+            "location": os.getenv("PAPERLESS_S3_PREFIX", ""),
+            "endpoint_url": os.getenv("PAPERLESS_S3_ENDPOINT_URL"),
+            "region_name": os.getenv("PAPERLESS_S3_REGION"),
+            "access_key": os.getenv("PAPERLESS_S3_ACCESS_KEY"),
+            "secret_key": os.getenv("PAPERLESS_S3_SECRET_KEY"),
+            "addressing_style": get_choice_from_env(
+                "PAPERLESS_S3_ADDRESSING_STYLE",
+                {"auto", "path", "virtual"},
+            ),
+            # media_storage relies on saves replacing existing files
+            "file_overwrite": True,
+        },
+    }
+
+
 def _rewrite_socket_url(url: str, scheme: str, old_param: str, new_param: str) -> str:
     """
     Swaps the scheme of a socket URL and renames the database query parameter.
