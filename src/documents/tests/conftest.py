@@ -10,6 +10,8 @@ from paperless_testing.factories import DocumentFactory
 if TYPE_CHECKING:
     from unittest.mock import MagicMock
 
+    from django.core.files.storage import Storage
+    from pytest_django.fixtures import Settings
     from pytest_mock import MockerFixture
 
     from documents.models import Document
@@ -48,6 +50,40 @@ def sample_doc(
         mime_type="application/pdf",
         archive_filename="0000001.pdf",
     )
+
+
+@pytest.fixture
+def remote_media(
+    paperless_dirs: "PaperlessDirs",
+    settings: "Settings",
+) -> "Storage":
+    """
+    Store originals, archive versions and thumbnails in memory, as in an object
+    storage. Files already in those directories are moved into it.
+    """
+    from django.core.files.storage import storages
+
+    settings.STORAGES = {
+        **settings.STORAGES,
+        "media": {"BACKEND": "paperless_testing.storage.OverwritingInMemoryStorage"},
+    }
+    storage = storages["media"]
+    for directory in (
+        paperless_dirs.originals_dir,
+        paperless_dirs.archive_dir,
+        paperless_dirs.thumbnail_dir,
+    ):
+        for file in [p for p in directory.glob("**/*") if p.is_file()]:
+            with file.open("rb") as f:
+                storage.save(file.relative_to(paperless_dirs.media_dir).as_posix(), f)
+            file.unlink()
+    return storage
+
+
+@pytest.fixture
+def remote_sample_doc(sample_doc: "Document", remote_media: "Storage") -> "Document":
+    """sample_doc with its files in the in-memory media storage."""
+    return sample_doc
 
 
 @pytest.fixture
