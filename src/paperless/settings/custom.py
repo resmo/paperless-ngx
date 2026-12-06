@@ -55,6 +55,9 @@ def parse_media_storage() -> dict[str, Any] | None:
             # Opened files spill to a temporary file above this size, the
             # default 0 keeps every file in memory
             "max_memory_size": 10 * 1024 * 1024,
+            # One thread per transfer, parallel parts of 8 MB each are buffered
+            # in memory and add up with concurrent downloads
+            "use_threads": False,
         },
     }
 

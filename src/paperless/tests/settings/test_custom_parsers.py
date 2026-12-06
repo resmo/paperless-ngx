@@ -774,6 +774,7 @@ class TestParseMediaStorage:
                 "addressing_style": "path",
                 "file_overwrite": True,
                 "max_memory_size": 10 * 1024 * 1024,
+                "use_threads": False,
             },
         }
 
