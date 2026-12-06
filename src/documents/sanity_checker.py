@@ -19,9 +19,9 @@ from typing import TypedDict
 
 from django.conf import settings
 
+from documents import media_storage
 from documents.models import Document
 from documents.utils import IterWrapper
-from documents.utils import compute_checksum
 from documents.utils import identity
 from paperless.config import GeneralConfig
 
@@ -163,6 +163,17 @@ def _build_present_files() -> set[Path]:
         for x in Path(settings.MEDIA_ROOT).glob("**/*")
         if not x.is_dir() and x.name not in settings.IGNORABLE_FILES
     }
+    if media_storage.is_remote():
+        present_files |= {
+            x
+            for directory in (
+                settings.ORIGINALS_DIR,
+                settings.ARCHIVE_DIR,
+                settings.THUMBNAIL_DIR,
+            )
+            for x in media_storage.iter_files(directory)
+            if x.name not in settings.IGNORABLE_FILES
+        }
 
     lockfile = Path(settings.MEDIA_LOCK).resolve()
     present_files.discard(lockfile)
@@ -184,13 +195,14 @@ def _check_thumbnail(
     """Verify the thumbnail exists and is readable."""
     # doc.thumbnail_path already returns a resolved Path; no need to re-resolve.
     thumbnail_path: Final[Path] = doc.thumbnail_path
-    if not thumbnail_path.is_file():
+    if not media_storage.exists(thumbnail_path):
         messages.error(doc.pk, "Thumbnail of document does not exist.")
         return
 
     present_files.discard(thumbnail_path)
     try:
-        _ = thumbnail_path.read_bytes()
+        with media_storage.open_file(thumbnail_path) as f:
+            f.read()
     except OSError as e:
         messages.error(doc.pk, f"Cannot read thumbnail file of document: {e}")
 
@@ -203,13 +215,13 @@ def _check_original(
     """Verify the original file exists, is readable, and has matching checksum."""
     # doc.source_path already returns a resolved Path; no need to re-resolve.
     source_path: Final[Path] = doc.source_path
-    if not source_path.is_file():
+    if not media_storage.exists(source_path):
         messages.error(doc.pk, "Original of document does not exist.")
         return
 
     present_files.discard(source_path)
     try:
-        checksum = compute_checksum(source_path)
+        checksum = media_storage.checksum(source_path)
     except OSError as e:
         messages.error(doc.pk, f"Cannot read original file of document: {e}")
     else:
@@ -241,13 +253,13 @@ def _check_archive(
             assert isinstance(doc.archive_path, Path)
         # doc.archive_path already returns a resolved Path; no need to re-resolve.
         archive_path: Final[Path] = doc.archive_path  # type: ignore[assignment]
-        if not archive_path.is_file():
+        if not media_storage.exists(archive_path):
             messages.error(doc.pk, "Archived version of document does not exist.")
             return
 
         present_files.discard(archive_path)
         try:
-            checksum = compute_checksum(archive_path)
+            checksum = media_storage.checksum(archive_path)
         except OSError as e:
             messages.error(
                 doc.pk,

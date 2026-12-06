@@ -178,7 +178,7 @@ def iter_files(directory: Path) -> Iterator[Path]:
     """The paths of all files below directory."""
     prefix = _name(directory)
     if prefix is None:
-        yield from (p for p in Path(directory).glob("**/*") if p.is_file())
+        yield from (p for p in Path(directory).resolve().glob("**/*") if p.is_file())
         return
     media_root = Path(settings.MEDIA_ROOT).resolve()
     storage = storages["media"]

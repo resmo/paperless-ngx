@@ -13,12 +13,15 @@ from typing import TYPE_CHECKING
 import pikepdf
 import pytest
 from django.core.files.base import ContentFile
+from django.core.files.storage import storages
+from django.core.management import call_command
 
 from documents import bulk_edit
 from documents import tasks
 from documents.file_moves import move_files_for_document
 from documents.management.commands.document_thumbnails import _process_document
 from documents.models import Document
+from documents.sanity_checker import check_sanity
 from documents.tasks import empty_trash
 from documents.tests.test_consumer import CopyParser
 
@@ -310,3 +313,85 @@ class TestProcessFiles:
         rotated = consume.call_args.kwargs["kwargs"]["input_doc"].original_file
         with pikepdf.open(rotated) as pdf:
             assert pdf.pages[0].obj.get("/Rotate") == 90
+
+
+@pytest.mark.django_db
+class TestCheckExportImport:
+    def test_sanity_check(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+    ):
+        """
+        GIVEN:
+            - A document with its files stored and an unknown stored file
+        WHEN:
+            - The sanity checker runs
+        THEN:
+            - The document's stored files pass the checks
+            - The unknown file is reported as orphaned
+        """
+        remote_media.save("documents/originals/orphan.pdf", ContentFile(b"orphan"))
+
+        messages = check_sanity()
+
+        assert not messages.has_error
+        assert messages.has_warning
+        assert "orphan.pdf" in str(messages[None])
+
+    def test_sanity_check_finds_wrong_checksum(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+    ):
+        """
+        GIVEN:
+            - A document whose stored original was changed
+        WHEN:
+            - The sanity checker runs
+        THEN:
+            - The checksum mismatch is reported
+        """
+        remote_media.save("documents/originals/0000001.pdf", ContentFile(b"changed"))
+
+        assert check_sanity().has_error
+
+    def test_export_and_import(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+        settings: Settings,
+        tmp_path_factory: pytest.TempPathFactory,
+    ):
+        """
+        GIVEN:
+            - A document with its files stored
+        WHEN:
+            - It is exported and imported into an empty media storage
+        THEN:
+            - The export holds its files
+            - The import stores them again and they pass the sanity checker
+        """
+        export_dir = tmp_path_factory.mktemp("export")
+        call_command("document_exporter", export_dir, skip_checks=True)
+
+        exported = sorted(p.suffix for p in export_dir.rglob("*") if p.is_file())
+        assert exported.count(".pdf") == 2
+        assert exported.count(".webp") == 1
+
+        Document.objects.all().delete()
+        # A new storage backend instance, without any files
+        settings.STORAGES = {**settings.STORAGES}
+        call_command(
+            "document_importer",
+            "--no-progress-bar",
+            export_dir,
+            skip_checks=True,
+        )
+
+        new_storage = storages["media"]
+        assert new_storage is not remote_media
+        assert new_storage.exists("documents/originals/0000001.pdf")
+        assert new_storage.exists("documents/archive/0000001.pdf")
+        assert new_storage.exists("documents/thumbnails/0000001.webp")
+        assert not check_sanity().has_error

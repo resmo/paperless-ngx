@@ -31,9 +31,9 @@ from django.db.models.signals import m2m_changed
 from django.db.models.signals import post_save
 from guardian.shortcuts import clear_ct_cache
 
+from documents import media_storage
 from documents.export.compression import compress_type_readable
 from documents.export.compression import unreadable_method_names
-from documents.file_handling import create_source_path_directory
 from documents.management.commands.base import PaperlessCommand
 from documents.management.commands.mixins import CryptMixin
 from documents.media_lock import media_lock
@@ -248,16 +248,13 @@ class Command(CryptMixin, PaperlessCommand):
             # We can expect data to exist in that case
             if not self.data_only:
                 for document_dir in [settings.ORIGINALS_DIR, settings.ARCHIVE_DIR]:
-                    if document_dir.exists() and document_dir.is_dir():
-                        for entry in document_dir.glob("**/*"):
-                            if entry.is_dir():
-                                continue
-                            self.stdout.write(
-                                self.style.WARNING(
-                                    f"Found file {entry.relative_to(document_dir)}, this might indicate a non-empty installation",
-                                ),
-                            )
-                            break
+                    for entry in media_storage.iter_files(document_dir):
+                        self.stdout.write(
+                            self.style.WARNING(
+                                f"Found file {entry.relative_to(document_dir.resolve())}, this might indicate a non-empty installation",
+                            ),
+                        )
+                        break
             # But existing users or other data still matters in a data only
             if (
                 User.objects.exclude(username__in=["consumer", "AnonymousUser"]).count()
@@ -663,25 +660,19 @@ class Command(CryptMixin, PaperlessCommand):
                 archive_path = None
 
             with media_lock():
-                if Path(document.source_path).is_file():
+                if media_storage.exists(document.source_path):
                     raise FileExistsError(document.source_path)
 
-                create_source_path_directory(document.source_path)
-
-                copy_file_with_basic_stats(document_path, document.source_path)
+                media_storage.copy(document_path, document.source_path)
 
                 if thumbnail_path:
-                    copy_file_with_basic_stats(
-                        thumbnail_path,
-                        document.thumbnail_path,
-                    )
+                    media_storage.copy(thumbnail_path, document.thumbnail_path)
 
                 if archive_path:
-                    create_source_path_directory(document.archive_path)
                     # TODO: this assumes that the export is valid and
                     #  archive_filename is present on all documents with
                     #  archived files
-                    copy_file_with_basic_stats(archive_path, document.archive_path)
+                    media_storage.copy(archive_path, document.archive_path)
 
         for record in self.track(
             _iter_share_link_bundle_copy_records(self.manifest_paths),
