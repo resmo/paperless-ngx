@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import datetime
 import logging
-import shutil
 import traceback as _tb
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -30,6 +29,7 @@ from django.utils import timezone
 from rest_framework import serializers
 
 from documents import matching
+from documents import media_storage
 from documents.caching import invalidate_llm_suggestions_cache
 from documents.caching import invalidate_suggestions_cache
 from documents.data_models import ConsumableDocument
@@ -56,7 +56,6 @@ from documents.models import WorkflowTrigger
 from documents.permissions import restrict_queryset_to_visible
 from documents.plugins.helpers import DocumentsStatusManager
 from documents.templating.utils import convert_format_str_to_template_format
-from documents.utils import copy_file_with_basic_stats
 from documents.workflows.actions import build_workflow_action_context
 from documents.workflows.actions import execute_email_action
 from documents.workflows.actions import execute_move_to_trash_action
@@ -360,11 +359,7 @@ def cleanup_document_deletion(sender, instance, **kwargs) -> None:
 
             logger.debug(f"Moving {instance.source_path} to trash at {new_file_path}")
             try:
-                shutil.move(
-                    instance.source_path,
-                    new_file_path,
-                    copy_function=copy_file_with_basic_stats,
-                )
+                media_storage.move(instance.source_path, new_file_path)
             except OSError as e:
                 logger.error(
                     f"Failed to move {instance.source_path} to trash at "
@@ -381,16 +376,16 @@ def cleanup_document_deletion(sender, instance, **kwargs) -> None:
             files += (instance.source_path,)
 
         for filename in files:
-            if filename and filename.is_file():
+            if filename and media_storage.exists(filename):
                 try:
-                    filename.unlink()
+                    media_storage.delete(filename)
                     logger.debug(f"Deleted file {filename}.")
                 except OSError as e:
                     logger.warning(
                         f"While deleting document {instance!s}, the file "
                         f"{filename} could not be deleted: {e}",
                     )
-            elif filename and not filename.is_file():
+            elif filename:
                 logger.warning(f"Expected {filename} to exist, but it did not")
 
         delete_empty_directories(

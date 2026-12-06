@@ -15,8 +15,11 @@ from django.core.files.base import ContentFile
 
 from documents.file_moves import move_files_for_document
 from documents.models import Document
+from documents.tasks import empty_trash
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from django.core.files.storage import Storage
     from pytest_django.fixtures import Settings
     from rest_framework.test import APIClient
@@ -176,3 +179,51 @@ class TestMoveFiles:
         with remote_media.open("documents/originals/renamed.pdf") as f:
             assert f.read() == b"other"
         assert remote_media.exists("documents/originals/renamed_01.pdf")
+
+
+@pytest.mark.django_db
+class TestDeleteFiles:
+    def test_empty_trash_deletes_stored_files(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+    ):
+        """
+        GIVEN:
+            - A trashed document with its files stored
+        WHEN:
+            - The trash is emptied
+        THEN:
+            - Its stored files are deleted
+        """
+        remote_sample_doc.delete()
+        empty_trash([remote_sample_doc.pk])
+
+        assert remote_media.listdir("documents/originals") == ([], [])
+        assert remote_media.listdir("documents/archive") == ([], [])
+        assert remote_media.listdir("documents/thumbnails") == ([], [])
+
+    def test_empty_trash_moves_original_to_trash_dir(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+        settings: Settings,
+        tmp_path: Path,
+    ):
+        """
+        GIVEN:
+            - A trashed document with its files stored and an EMPTY_TRASH_DIR
+        WHEN:
+            - The trash is emptied
+        THEN:
+            - The original is downloaded into EMPTY_TRASH_DIR and deleted
+        """
+        settings.EMPTY_TRASH_DIR = tmp_path / "trash"
+        with remote_media.open("documents/originals/0000001.pdf") as f:
+            original = f.read()
+
+        remote_sample_doc.delete()
+        empty_trash([remote_sample_doc.pk])
+
+        assert (tmp_path / "trash" / "0000001.pdf").read_bytes() == original
+        assert remote_media.listdir("documents/originals") == ([], [])
