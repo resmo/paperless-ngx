@@ -17,6 +17,8 @@ import pytest
 
 from documents import media_storage
 from documents import tasks
+from documents.classifier import DocumentClassifier
+from documents.classifier import load_classifier
 from documents.consumer import ConsumerError
 from documents.data_models import ConsumableDocument
 from documents.data_models import DocumentSource
@@ -178,3 +180,39 @@ class TestHandOver:
             pikepdf.open(collated) as pdf,
         ):
             assert len(pdf.pages) == 5
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("shared_nothing")
+class TestClassifier:
+    def test_model_is_shared(self, settings: Settings, mocker: MockerFixture):
+        """
+        GIVEN:
+            - A model trained and saved by one instance
+        WHEN:
+            - Another instance, without the model file, loads it
+            - And loads it again
+        THEN:
+            - The model is fetched from the media storage, only once
+        """
+        DocumentClassifier().save()
+        settings.MODEL_FILE.unlink()
+        copy = mocker.spy(media_storage, "copy")
+
+        assert load_classifier(raise_exception=True) is not None
+        assert load_classifier(raise_exception=True) is not None
+        assert copy.call_count == 1
+
+    def test_removed_model_is_not_used(self):
+        """
+        GIVEN:
+            - A model saved by one instance
+        WHEN:
+            - Another instance removes it
+        THEN:
+            - The first instance does not use its local model anymore
+        """
+        DocumentClassifier().save()
+        media_storage.delete(media_storage.shared_dir() / "classification_model.pickle")
+
+        assert load_classifier() is None

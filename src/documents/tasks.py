@@ -29,6 +29,7 @@ from documents.bulk_download import OriginalsOnlyStrategy
 from documents.caching import clear_document_caches
 from documents.classifier import DocumentClassifier
 from documents.classifier import load_classifier
+from documents.classifier import remove_model
 from documents.consumer import AsnCheckPlugin
 from documents.consumer import ConsumeFileDuplicateError
 from documents.consumer import ConsumerPlugin
@@ -163,9 +164,9 @@ def train_classifier(
         logger.info(result)
         # Special case, items were once auto and trained, so remove the model
         # and prevent its use again
-        if settings.MODEL_FILE.exists():  # pragma: no cover
+        if settings.MODEL_FILE.exists() or settings.SHARED_NOTHING:  # pragma: no cover
             logger.info(f"Removing {settings.MODEL_FILE} so it won't be used")
-            settings.MODEL_FILE.unlink()
+            remove_model()
         return result
 
     classifier = load_classifier()

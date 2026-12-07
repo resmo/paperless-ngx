@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import os
 import pickle
 import re
 import unicodedata
@@ -24,6 +25,7 @@ from django.core.cache import cache
 from django.core.cache import caches
 from django.db.models import Prefetch
 
+from documents import media_storage
 from documents._snowball_stopwords import ENGLISH as ENGLISH_STOP_WORDS
 from documents.caching import CACHE_5_MINUTES
 from documents.caching import CACHE_50_MINUTES
@@ -112,7 +114,42 @@ class ClassifierModelCorruptError(Exception):
     pass
 
 
+def _stored_model() -> Path:
+    """The model in the media storage, when instances share no file system."""
+    return media_storage.shared_dir() / settings.MODEL_FILE.name
+
+
+def _pull_model() -> None:
+    """Replace the local model with the stored one, if that differs."""
+    stored = _stored_model()
+    local = Path(settings.MODEL_FILE)
+    if not media_storage.exists(stored):
+        local.unlink(missing_ok=True)
+        return
+    stored_time = media_storage.modified_time(stored).timestamp()
+    if local.is_file() and local.stat().st_mtime == stored_time:
+        return
+    # Replaced at once, other processes may be reading the local model
+    download = local.with_name(f"{local.name}.{os.getpid()}.download")
+    media_storage.copy(stored, download)
+    os.utime(download, (stored_time, stored_time))
+    download.replace(local)
+
+
+def remove_model() -> None:
+    """Delete the model, so it is not used anymore."""
+    Path(settings.MODEL_FILE).unlink(missing_ok=True)
+    if settings.SHARED_NOTHING:
+        media_storage.delete(_stored_model())
+
+
 def load_classifier(*, raise_exception: bool = False) -> DocumentClassifier | None:
+    if settings.SHARED_NOTHING:
+        try:
+            _pull_model()
+        except OSError:
+            logger.exception("IO error while fetching the stored classification model")
+
     if not settings.MODEL_FILE.is_file():
         logger.debug(
             "Document classification model does not exist (yet), not "
@@ -126,7 +163,7 @@ def load_classifier(*, raise_exception: bool = False) -> DocumentClassifier | No
 
     except IncompatibleClassifierVersionError as e:
         logger.info(f"Classifier version incompatible: {e.message}, will re-train")
-        Path(settings.MODEL_FILE).unlink()
+        remove_model()
         classifier = None
         if raise_exception:
             raise e
@@ -136,7 +173,7 @@ def load_classifier(*, raise_exception: bool = False) -> DocumentClassifier | No
             "Unrecoverable error while loading document "
             "classification model, deleting model file.",
         )
-        Path(settings.MODEL_FILE).unlink()
+        remove_model()
         classifier = None
         if raise_exception:
             raise e
@@ -269,6 +306,12 @@ class DocumentClassifier:
                 f,
                 protocol=pickle.HIGHEST_PROTOCOL,
             )
+        if settings.SHARED_NOTHING:
+            stored = _stored_model()
+            media_storage.copy(settings.MODEL_FILE, stored)
+            # Saves fetching it again
+            stored_time = media_storage.modified_time(stored).timestamp()
+            os.utime(settings.MODEL_FILE, (stored_time, stored_time))
 
     def train(
         self,
