@@ -1,12 +1,12 @@
 import datetime as dt
 import logging
 import os
-import shutil
 from pathlib import Path
 from typing import Final
 
 from django.conf import settings
 
+from documents import media_storage
 from documents.consumer import ConsumerError
 from documents.converters import convert_from_tiff_to_pdf
 from documents.plugins.base import ConsumeTaskPlugin
@@ -32,7 +32,36 @@ class CollatePlugin(NoCleanupPluginMixin, NoSetupPluginMixin, ConsumeTaskPlugin)
         return (
             settings.CONSUMER_ENABLE_COLLATE_DOUBLE_SIDED
             and settings.CONSUMER_COLLATE_DOUBLE_SIDED_SUBDIR_NAME
-            in self.input_doc.original_file.parts
+            in self._consumed_path.parts
+        )
+
+    @property
+    def _consumed_path(self) -> Path:
+        """Where the file was consumed from, before any hand over."""
+        return self.input_doc.original_path or self.input_doc.original_file
+
+    def _consume(self, collated: Path, path: Path) -> None:
+        """Queue the collated file as if it was consumed from path."""
+        from documents import tasks
+        from documents.data_models import ConsumableDocument
+        from documents.data_models import DocumentMetadataOverrides
+        from documents.data_models import DocumentSource
+        from documents.management.commands.document_consumer import _tags_from_path
+        from documents.models import PaperlessTask
+
+        tag_ids = None
+        if settings.CONSUMER_SUBDIRS_AS_TAGS:
+            tag_ids = _tags_from_path(path, settings.CONSUMPTION_DIR)
+        tasks.consume_file.apply_async(
+            kwargs={
+                "input_doc": ConsumableDocument(
+                    source=DocumentSource.ConsumeFolder,
+                    original_file=collated,
+                    original_path=path,
+                ),
+                "overrides": DocumentMetadataOverrides(tag_ids=tag_ids),
+            },
+            headers={"trigger_source": PaperlessTask.TriggerSource.FOLDER_CONSUME},
         )
 
     def run(self) -> str | None:
@@ -70,16 +99,22 @@ class CollatePlugin(NoCleanupPluginMixin, NoSetupPluginMixin, ConsumeTaskPlugin)
                 "Unsupported file type for collation of double-sided scans",
             )
 
-        staging: Path = settings.SCRATCH_DIR / STAGING_FILE_NAME
+        # When instances share no file system, the even pages may reach another
+        # instance than the odd ones, so they wait in the media storage
+        staging: Path = (
+            media_storage.shared_dir()
+            if settings.SHARED_NOTHING
+            else settings.SCRATCH_DIR
+        ) / STAGING_FILE_NAME
 
         valid_staging_exists = False
-        if staging.exists():
-            stats = staging.stat()
+        if media_storage.exists(staging):
+            age = dt.datetime.now(tz=dt.UTC) - media_storage.modified_time(staging)
             # if the file is older than the timeout, we don't consider
             # it valid
-            if (dt.datetime.now().timestamp() - stats.st_mtime) > TIMEOUT_SECONDS:
+            if age.total_seconds() > TIMEOUT_SECONDS:
                 logger.warning("Outdated double sided staging file exists, deleting it")
-                staging.unlink()
+                media_storage.delete(staging)
             else:
                 valid_staging_exists = True
 
@@ -88,7 +123,11 @@ class CollatePlugin(NoCleanupPluginMixin, NoSetupPluginMixin, ConsumeTaskPlugin)
 
             try:
                 # Collate pages from second PDF in reverse order
-                with Pdf.open(staging) as pdf1, Pdf.open(pdf_file) as pdf2:
+                with (
+                    media_storage.local_copy(staging) as staging_copy,
+                    Pdf.open(staging_copy) as pdf1,
+                    Pdf.open(pdf_file) as pdf2,
+                ):
                     pdf2.pages.reverse()
                     try:
                         for i, page in enumerate(pdf2.pages):
@@ -104,7 +143,7 @@ class CollatePlugin(NoCleanupPluginMixin, NoSetupPluginMixin, ConsumeTaskPlugin)
                     # Merged file has the same path, but without the
                     # double-sided subdir. Therefore, it is also in the
                     # consumption dir and will be picked up for processing
-                    old_file = self.input_doc.original_file
+                    old_file = self._consumed_path
                     new_file = Path(
                         *(
                             part
@@ -115,9 +154,15 @@ class CollatePlugin(NoCleanupPluginMixin, NoSetupPluginMixin, ConsumeTaskPlugin)
                             != settings.CONSUMER_COLLATE_DOUBLE_SIDED_SUBDIR_NAME
                         ),
                     )
-                    # If the user didn't create the subdirs yet, do it for them
-                    new_file.parent.mkdir(parents=True, exist_ok=True)
-                    pdf1.save(new_file)
+                    if settings.SHARED_NOTHING:
+                        # The consumption dir is on another instance
+                        collated = self.base_tmp_dir / new_file.name
+                        pdf1.save(collated)
+                        self._consume(collated, new_file)
+                    else:
+                        # If the user didn't create the subdirs yet, do it for them
+                        new_file.parent.mkdir(parents=True, exist_ok=True)
+                        pdf1.save(new_file)
                 logger.info("Collated documents into new file %s", new_file)
                 raise StopConsumeTaskError(
                     "Success. Even numbered pages of double sided scan collated "
@@ -129,14 +174,16 @@ class CollatePlugin(NoCleanupPluginMixin, NoSetupPluginMixin, ConsumeTaskPlugin)
                 # the process from scratch; after all, the staging file
                 # with the odd numbered pages might be the culprit
                 pdf_file.unlink()
-                staging.unlink()
+                media_storage.delete(staging)
 
         else:
-            shutil.move(pdf_file, staging)
+            media_storage.move(pdf_file, staging)
             # update access to modification time so we know if the file
-            # is outdated when another file gets uploaded
-            timestamp = dt.datetime.now().timestamp()
-            os.utime(staging, (timestamp, timestamp))
+            # is outdated when another file gets uploaded, a stored file has
+            # the time it was stored
+            if not media_storage.is_stored(staging):
+                timestamp = dt.datetime.now().timestamp()
+                os.utime(staging, (timestamp, timestamp))
             logger.info(
                 "Got scan with odd numbered pages of double-sided scan, moved it to %s",
                 staging,

@@ -6,6 +6,10 @@ They live in ORIGINALS_DIR, ARCHIVE_DIR and THUMBNAIL_DIR. When STORAGES has a
 path relative to MEDIA_ROOT. Code keeps using Document.source_path and friends
 and reads, writes, moves and deletes those paths through this module. Any other
 path, such as a file in SCRATCH_DIR or EMPTY_TRASH_DIR, is always a local file.
+
+With PAPERLESS_SHARED_NOTHING, instances share no file system, so files they
+hand to each other go through the media storage as well, below transfer_dir()
+and shared_dir().
 """
 
 from __future__ import annotations
@@ -14,6 +18,7 @@ import hashlib
 import os
 import shutil
 import tempfile
+import uuid
 from contextlib import contextmanager
 from datetime import UTC
 from datetime import datetime
@@ -37,16 +42,25 @@ def is_remote() -> bool:
     return "media" in settings.STORAGES
 
 
+def transfer_dir() -> Path:
+    """Files handed from one instance to another, such as files to consume."""
+    return Path(settings.MEDIA_ROOT) / "transfer"
+
+
+def shared_dir() -> Path:
+    """State all instances share, such as the classifier."""
+    return Path(settings.MEDIA_ROOT) / "shared"
+
+
 def _name(path: Path) -> str | None:
     """The object name of path in the media storage, None for a local file."""
     if not is_remote():
         return None
     path = Path(path).resolve()
-    for directory in (
-        settings.ORIGINALS_DIR,
-        settings.ARCHIVE_DIR,
-        settings.THUMBNAIL_DIR,
-    ):
+    directories = [settings.ORIGINALS_DIR, settings.ARCHIVE_DIR, settings.THUMBNAIL_DIR]
+    if settings.SHARED_NOTHING:
+        directories += [transfer_dir(), shared_dir()]
+    for directory in directories:
         if path.is_relative_to(Path(directory).resolve()):
             return path.relative_to(Path(settings.MEDIA_ROOT).resolve()).as_posix()
     return None
@@ -61,6 +75,11 @@ def _errors() -> Iterator[None]:
         raise
     except Exception as e:
         raise OSError(f"Media storage error: {e}") from e
+
+
+def is_stored(path: Path) -> bool:
+    """Whether path is in the media storage rather than a local file."""
+    return _name(path) is not None
 
 
 def exists(path: Path) -> bool:
@@ -166,6 +185,33 @@ def move(source: Path, path: Path) -> None:
     # use a server side copy if renaming large files gets too slow.
     copy(source, path)
     delete(source)
+
+
+def hand_over(path: Path) -> Path:
+    """
+    Move the local file path into the media storage, so another instance can
+    take it over, and return its path there.
+    """
+    stored = transfer_dir() / uuid.uuid4().hex / Path(path).name
+    move(path, stored)
+    return stored
+
+
+@contextmanager
+def taken_over(path: Path, mtime: float | None = None) -> Iterator[Path]:
+    """
+    A local copy of a file from hand_over, or path itself when it is local,
+    with modification time mtime if given. Like the local file, the stored one
+    is deleted when the block deletes the copy, for example after consuming it.
+    """
+    with local_copy(path) as local:
+        if mtime is not None:
+            os.utime(local, (mtime, mtime))
+        try:
+            yield local
+        finally:
+            if not local.exists():
+                delete(path)
 
 
 def delete(path: Path) -> None:

@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import TypedDict
 
 import magic
+from django.conf import settings
 
 
 class StoredBarcode(TypedDict):
@@ -164,12 +165,17 @@ class ConsumableDocument:
     original_path: Path | None = None
     mailrule_id: int | None = None
     mime_type: str = dataclasses.field(init=False, default=None)
+    # The modification time of a file handed over through the media storage
+    original_mtime: float | None = dataclasses.field(init=False, default=None)
 
     def __post_init__(self) -> None:
         """
         After a dataclass is initialized, this is called to finalize some data
         1. Make sure the original path is an absolute, fully qualified path
         2. Get the mime type of the file
+        3. When instances share no file system, hand the file over through the
+           media storage to the one that consumes it, keeping its path in
+           original_path for workflow matching
         """
         # Always fully qualify the path first thing
         # Just in case, convert to a path if it's a str
@@ -178,6 +184,13 @@ class ConsumableDocument:
         # Get the file type once at init
         # Note this function isn't called when the object is unpickled
         self.mime_type = magic.from_file(self.original_file, mime=True)
+
+        if settings.SHARED_NOTHING:
+            from documents import media_storage
+
+            self.original_path = self.original_path or self.original_file
+            self.original_mtime = self.original_file.stat().st_mtime
+            self.original_file = media_storage.hand_over(self.original_file)
 
 
 class ConsumeFileDuplicateResult(TypedDict):

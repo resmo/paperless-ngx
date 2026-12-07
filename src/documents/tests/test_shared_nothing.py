@@ -1,0 +1,180 @@
+"""
+Instances that share no file system (PAPERLESS_SHARED_NOTHING): whatever one
+instance hands to another goes through the media storage, held in memory by
+the remote_media fixture, and Redis, faked by the shared_nothing fixture.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import shutil
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import pikepdf
+import pytest
+
+from documents import media_storage
+from documents import tasks
+from documents.consumer import ConsumerError
+from documents.data_models import ConsumableDocument
+from documents.data_models import DocumentSource
+from documents.models import Document
+from documents.tests.test_consumer import CopyParser
+from documents.tests.test_consumer import FaultyParser
+from paperless_testing.samples import SIMPLE_DIGITAL_PDF
+
+if TYPE_CHECKING:
+    from django.core.files.storage import Storage
+    from pytest_django.fixtures import Settings
+    from pytest_mock import MockerFixture
+
+    from paperless_testing.dirs import PaperlessDirs
+
+SAMPLE_DIR = Path(__file__).parent / "samples"
+
+# 2001-09-09, a modification time no test file has by chance
+MTIME = 1_000_000_000
+
+
+def _stored_names(directory: Path) -> list[str]:
+    return [path.name for path in media_storage.iter_files(directory)]
+
+
+def _file_to_consume(directory: Path, sample: Path = SIMPLE_DIGITAL_PDF) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    file = directory / "upload.pdf"
+    shutil.copy(sample, file)
+    os.utime(file, (MTIME, MTIME))
+    return file
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("shared_nothing", "fake_progress_manager")
+class TestHandOver:
+    @pytest.fixture(autouse=True)
+    def _parser(self, mocker: MockerFixture) -> None:
+        mocker.patch(
+            "documents.consumer.get_parser_registry",
+        ).return_value.get_parser_for_file.return_value = CopyParser
+
+    def test_files_to_consume_are_handed_over(self, paperless_dirs: PaperlessDirs):
+        """
+        GIVEN:
+            - A file uploaded to one instance
+        WHEN:
+            - It is queued for consumption
+        THEN:
+            - It moved into the media storage, for any instance to consume
+            - Its path and modification time are kept
+        """
+        file = _file_to_consume(paperless_dirs.scratch_dir / "upload")
+
+        input_doc = ConsumableDocument(
+            source=DocumentSource.ApiUpload,
+            original_file=file,
+        )
+
+        assert not file.exists()
+        assert media_storage.is_stored(input_doc.original_file)
+        assert _stored_names(media_storage.transfer_dir()) == ["upload.pdf"]
+        assert input_doc.original_path == file
+        assert input_doc.original_mtime == MTIME
+        assert input_doc.mime_type == "application/pdf"
+
+    def test_handed_over_files_are_consumed(self, paperless_dirs: PaperlessDirs):
+        """
+        GIVEN:
+            - A file handed over for consumption, without a date in its content
+        WHEN:
+            - Another instance consumes it
+        THEN:
+            - The document is created, dated by the file's modification time
+            - The handed over file is deleted
+        """
+        input_doc = ConsumableDocument(
+            source=DocumentSource.ApiUpload,
+            original_file=_file_to_consume(paperless_dirs.scratch_dir / "upload"),
+        )
+
+        tasks.consume_file(input_doc, None)
+
+        document = Document.objects.get()
+        assert document.original_filename == "upload.pdf"
+        assert document.created == dt.date(2001, 9, 9)
+        assert _stored_names(media_storage.transfer_dir()) == []
+
+    def test_failed_files_are_kept(
+        self,
+        paperless_dirs: PaperlessDirs,
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - A file handed over for consumption
+        WHEN:
+            - Consuming it fails
+        THEN:
+            - The handed over file is kept, like a local file would be
+        """
+        mocker.patch(
+            "documents.consumer.get_parser_registry",
+        ).return_value.get_parser_for_file.return_value = FaultyParser
+        input_doc = ConsumableDocument(
+            source=DocumentSource.ApiUpload,
+            original_file=_file_to_consume(paperless_dirs.scratch_dir / "upload"),
+        )
+
+        with pytest.raises(ConsumerError):
+            tasks.consume_file(input_doc, None)
+
+        assert _stored_names(media_storage.transfer_dir()) == ["upload.pdf"]
+
+    def test_double_sided_scans_are_collated(
+        self,
+        paperless_dirs: PaperlessDirs,
+        remote_media: Storage,
+        settings: Settings,
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - Collation of double sided scans
+        WHEN:
+            - The odd and then the even pages are consumed, from the
+              double sided subdirectory of the consumption dir
+        THEN:
+            - The odd pages wait in the media storage
+            - The collated file is queued for consumption, handed over, as if
+              consumed from the consumption dir
+        """
+        settings.CONSUMER_ENABLE_COLLATE_DOUBLE_SIDED = True
+        double_sided_dir = paperless_dirs.consumption_dir / "double-sided"
+        queued = mocker.patch.object(tasks.consume_file, "apply_async")
+
+        for sample in ("double-sided-odd.pdf", "double-sided-even.pdf"):
+            tasks.consume_file(
+                ConsumableDocument(
+                    source=DocumentSource.ConsumeFolder,
+                    original_file=_file_to_consume(
+                        double_sided_dir,
+                        SAMPLE_DIR / sample,
+                    ),
+                ),
+                None,
+            )
+            if sample == "double-sided-odd.pdf":
+                assert remote_media.exists("shared/double-sided-staging.pdf")
+
+        assert not remote_media.exists("shared/double-sided-staging.pdf")
+        input_doc = queued.call_args.kwargs["kwargs"]["input_doc"]
+        assert input_doc.original_path == (
+            paperless_dirs.consumption_dir / "upload-collated.pdf"
+        )
+        assert _stored_names(media_storage.transfer_dir()) == ["upload-collated.pdf"]
+        with (
+            media_storage.local_copy(input_doc.original_file) as collated,
+            pikepdf.open(collated) as pdf,
+        ):
+            assert len(pdf.pages) == 5
