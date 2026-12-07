@@ -552,6 +552,14 @@ the same PostgreSQL or MariaDB database and the same Redis.
     [`PAPERLESS_SCHEDULER_DISABLE`](#PAPERLESS_SCHEDULER_DISABLE) on all
     other instances.
 
+    All instances must run the same version of Paperless-ngx. An instance
+    of an older version takes the classifier and the search index of a newer
+    one for broken, and deletes or empties them. Each instance applies the
+    database migrations on start, and the lock that makes them take turns is
+    in the data directory. So when you install or update, stop all instances,
+    start one and wait until it is up, then start the others. On Kubernetes,
+    use the `Recreate` update strategy, not `RollingUpdate`.
+
     The index of the [AI features](#ai) is not shared: each instance only
     knows the documents it indexed itself, so features that use it do not
     work reliably with several instances.
