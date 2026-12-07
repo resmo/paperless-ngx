@@ -38,7 +38,7 @@ def parse_media_storage() -> dict[str, Any] | None:
     if not bucket:
         return None
     return {
-        "BACKEND": "storages.backends.s3.S3Storage",
+        "BACKEND": "documents.s3_storage.S3Storage",
         "OPTIONS": {
             "bucket_name": bucket,
             "location": os.getenv("PAPERLESS_S3_PREFIX", ""),

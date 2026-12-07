@@ -763,7 +763,7 @@ class TestParseMediaStorage:
         )
 
         assert parse_media_storage() == {
-            "BACKEND": "storages.backends.s3.S3Storage",
+            "BACKEND": "documents.s3_storage.S3Storage",
             "OPTIONS": {
                 "bucket_name": "paperless",
                 "location": "media",
