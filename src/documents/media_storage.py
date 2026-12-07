@@ -188,31 +188,32 @@ def move(source: Path, path: Path) -> None:
     delete(source)
 
 
-def hand_over(path: Path) -> Path:
+def hand_over(path: Path) -> str:
     """
     Move the local file path into the media storage, so another instance can
-    take it over, and return its path there.
+    take it over, and return the name to take it over by. Not a path: paths
+    differ between instances.
     """
-    stored = transfer_dir() / uuid.uuid4().hex / Path(path).name
-    move(path, stored)
-    return stored
+    name = f"{uuid.uuid4().hex}/{Path(path).name}"
+    move(path, transfer_dir() / name)
+    return name
 
 
 @contextmanager
-def taken_over(path: Path, mtime: float | None = None) -> Iterator[Path]:
+def taken_over(name: str, mtime: float) -> Iterator[Path]:
     """
-    A local copy of a file from hand_over, or path itself when it is local,
-    with modification time mtime if given. Like the local file, the stored one
-    is deleted when the block deletes the copy, for example after consuming it.
+    A local copy of the file handed over by name, with modification time mtime.
+    Like a local file, the stored one is deleted when the block deletes the
+    copy, for example after consuming it.
     """
-    with local_copy(path) as local:
-        if mtime is not None:
-            os.utime(local, (mtime, mtime))
+    stored = transfer_dir() / name
+    with local_copy(stored) as local:
+        os.utime(local, (mtime, mtime))
         try:
             yield local
         finally:
             if not local.exists():
-                delete(path)
+                delete(stored)
 
 
 def delete(path: Path) -> None:

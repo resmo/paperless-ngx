@@ -6,6 +6,7 @@ import zipfile
 from collections.abc import Callable
 from collections.abc import Iterator
 from contextlib import contextmanager
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -224,9 +225,13 @@ def consume_file(
                 self.request.id,
             ) as status_mgr,
             TemporaryDirectory(dir=settings.SCRATCH_DIR) as tmp_dir,
-            media_storage.taken_over(
-                input_doc.original_file,
-                input_doc.original_mtime,
+            (
+                media_storage.taken_over(
+                    input_doc.handed_over,
+                    input_doc.original_mtime,
+                )
+                if input_doc.handed_over
+                else nullcontext(input_doc.original_file)
             ) as original_file,
         ):
             tmp_dir = Path(tmp_dir)

@@ -34,6 +34,7 @@ from documents.search import TantivyBackend
 from documents.search import get_backend
 from documents.tests.test_consumer import CopyParser
 from documents.tests.test_consumer import FaultyParser
+from paperless.models import ApplicationConfiguration
 from paperless_testing.factories import DocumentFactory
 from paperless_testing.samples import SIMPLE_DIGITAL_PDF
 
@@ -93,18 +94,23 @@ class TestHandOver:
         )
 
         assert not file.exists()
-        assert media_storage.is_stored(input_doc.original_file)
+        assert input_doc.handed_over.endswith("/upload.pdf")
         assert _stored_names(media_storage.transfer_dir()) == ["upload.pdf"]
         assert input_doc.original_path == file
         assert input_doc.original_mtime == MTIME
         assert input_doc.mime_type == "application/pdf"
 
-    def test_handed_over_files_are_consumed(self, paperless_dirs: PaperlessDirs):
+    def test_handed_over_files_are_consumed(
+        self,
+        paperless_dirs: PaperlessDirs,
+        settings: Settings,
+        tmp_path: Path,
+    ):
         """
         GIVEN:
             - A file handed over for consumption, without a date in its content
         WHEN:
-            - Another instance consumes it
+            - Another instance, with other directories, consumes it
         THEN:
             - The document is created, dated by the file's modification time
             - The handed over file is deleted
@@ -113,6 +119,11 @@ class TestHandOver:
             source=DocumentSource.ApiUpload,
             original_file=_file_to_consume(paperless_dirs.scratch_dir / "upload"),
         )
+        media_root = tmp_path / "other" / "media"
+        settings.MEDIA_ROOT = media_root
+        settings.ORIGINALS_DIR = media_root / "documents" / "originals"
+        settings.ARCHIVE_DIR = media_root / "documents" / "archive"
+        settings.THUMBNAIL_DIR = media_root / "documents" / "thumbnails"
 
         tasks.consume_file(input_doc, None)
 
@@ -190,7 +201,7 @@ class TestHandOver:
         )
         assert _stored_names(media_storage.transfer_dir()) == ["upload-collated.pdf"]
         with (
-            media_storage.local_copy(input_doc.original_file) as collated,
+            media_storage.taken_over(input_doc.handed_over, MTIME) as collated,
             pikepdf.open(collated) as pdf,
         ):
             assert len(pdf.pages) == 5
@@ -216,6 +227,27 @@ class TestClassifier:
         assert load_classifier(raise_exception=True) is not None
         assert load_classifier(raise_exception=True) is not None
         assert copy.call_count == 1
+
+    def test_tampered_model_is_not_loaded(
+        self,
+        tmp_path: Path,
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - A stored model that was not signed with the secret key
+        WHEN:
+            - An instance loads the model
+        THEN:
+            - It is not unpickled, but deleted
+        """
+        stored = media_storage.shared_dir() / "classification_model.pickle"
+        media_storage.copy(_file_to_consume(tmp_path), stored)
+        unpickle = mocker.patch("documents.classifier.pickle.loads")
+
+        assert load_classifier() is None
+        unpickle.assert_not_called()
+        assert not media_storage.exists(stored)
 
     def test_removed_model_is_not_used(self):
         """
@@ -291,8 +323,9 @@ class TestSharedFiles:
             "default": {"BACKEND": "documents.media_storage.SharedFileSystemStorage"},
         }
         logo = (SAMPLE_DIR / "simple.jpg").read_bytes()
+        config, _ = ApplicationConfiguration.objects.get_or_create()
         response = admin_client.patch(
-            "/api/config/1/",
+            f"/api/config/{config.pk}/",
             {"app_logo": SimpleUploadedFile("simple.jpg", logo, "image/jpeg")},
             format="multipart",
         )

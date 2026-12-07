@@ -165,7 +165,9 @@ class ConsumableDocument:
     original_path: Path | None = None
     mailrule_id: int | None = None
     mime_type: str = dataclasses.field(init=False, default=None)
-    # The modification time of a file handed over through the media storage
+    # A file handed over through the media storage: its name there, as
+    # media_storage.hand_over returned it, and its modification time
+    handed_over: str | None = dataclasses.field(init=False, default=None)
     original_mtime: float | None = dataclasses.field(init=False, default=None)
 
     def __post_init__(self) -> None:
@@ -190,7 +192,7 @@ class ConsumableDocument:
 
             self.original_path = self.original_path or self.original_file
             self.original_mtime = self.original_file.stat().st_mtime
-            self.original_file = media_storage.hand_over(self.original_file)
+            self.handed_over = media_storage.hand_over(self.original_file)
 
 
 class ConsumeFileDuplicateResult(TypedDict):
