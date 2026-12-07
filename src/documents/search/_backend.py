@@ -5,8 +5,6 @@ import random
 import re
 import threading
 import time
-from contextlib import ExitStack
-from contextlib import nullcontext
 from datetime import UTC
 from datetime import datetime
 from datetime import timedelta
@@ -40,7 +38,6 @@ from documents.search._schema import wipe_index
 from documents.search._tokenizer import ascii_fold
 from documents.search._tokenizer import autocomplete_tokens
 from documents.search._tokenizer import register_tokenizers
-from documents.shared_lock import shared_lock
 from documents.utils import IterWrapper
 from documents.utils import QuerySetStream
 from documents.utils import identity
@@ -203,12 +200,19 @@ class WriteBatch:
             batch.remove(doc_id)
     """
 
-    def __init__(self, backend: TantivyBackend, lock_timeout: float):
+    def __init__(
+        self,
+        backend: TantivyBackend,
+        lock_timeout: float,
+        *,
+        locked: bool = False,
+    ):
+        # locked: the caller holds the file lock already
         self._backend = backend
         self._lock_timeout = lock_timeout
+        self._locked = locked
         self._raw_writer: tantivy.IndexWriter | None = None
         self._lock = None
-        self._shared_lock: ExitStack | None = None
 
     @property
     def _writer(self) -> tantivy.IndexWriter:
@@ -217,7 +221,7 @@ class WriteBatch:
         )
         return self._raw_writer
 
-    def __enter__(self) -> Self:
+    def _acquire_lock(self) -> None:
         lock_path = self._backend._path / ".tantivy.lock"
         self._lock = filelock.FileLock(str(lock_path))
         for attempt in range(_LOCK_RETRY_ATTEMPTS):
@@ -242,29 +246,9 @@ class WriteBatch:
                 )
                 time.sleep(sleep_s)
 
-        if settings.SHARED_NOTHING:
-            # Other instances write the index too, start from the latest copy
-            self._shared_lock = ExitStack()
-            try:
-                try:
-                    self._shared_lock.enter_context(
-                        shared_lock(_replica.LOCK, self._lock_timeout),
-                    )
-                except filelock.Timeout as e:
-                    raise SearchIndexLockError(
-                        "Could not acquire the shared index lock within "
-                        f"{self._lock_timeout}s",
-                    ) from e
-                try:
-                    _replica.pull(self._backend._path)
-                except OSError as e:
-                    raise SearchIndexLockError(
-                        "Could not fetch the search index",
-                    ) from e
-            except BaseException:
-                self._shared_lock.close()
-                self._lock.release()
-                raise
+    def __enter__(self) -> Self:
+        if not self._locked:
+            self._acquire_lock()
 
         # Open a fresh Index (and thus a fresh Tantivy ManagedDirectory)
         # for the write, rather than reusing the process-local cached
@@ -296,16 +280,6 @@ class WriteBatch:
                 # in-progress merge on the same index files.
                 self._writer.wait_merging_threads()
                 self._backend._index.reload()
-                if self._shared_lock is not None:
-                    try:
-                        _replica.push(self._backend._path)
-                    except OSError as e:
-                        # The next write starts from the stored copy, without
-                        # this change, so the caller must retry it
-                        _replica.forget(self._backend._path)
-                        raise SearchIndexLockError(
-                            "Could not store the search index",
-                        ) from e
         finally:
             # Always release the writer (and Tantivy's internal writer lock),
             # even if commit/merge/reload raised, so the next batch can acquire
@@ -316,8 +290,6 @@ class WriteBatch:
                 self._raw_writer = None
             if self._lock is not None:
                 self._lock.release()
-            if self._shared_lock is not None:
-                self._shared_lock.close()
 
     def add_or_update(self, document: Document) -> None:
         """
@@ -501,8 +473,11 @@ class TantivyBackend:
         if self._raw_index is not None:
             return  # pragma: no cover
         if settings.SHARED_NOTHING:
-            _replica.refresh(self._path)
+            # A copy on disk, the changes are applied to it
+            self._path.mkdir(parents=True, exist_ok=True)
         self._load()
+        if settings.SHARED_NOTHING:
+            _replica.catch_up(self)
 
     def _load(self) -> None:
         index = open_or_rebuild_index(self._path)
@@ -512,8 +487,8 @@ class TantivyBackend:
 
     def _searcher(self) -> tantivy.Searcher:
         """A searcher, on the latest copy of the index when nothing is shared."""
-        if settings.SHARED_NOTHING and _replica.refresh(self._path):
-            self._load()
+        if settings.SHARED_NOTHING:
+            _replica.catch_up(self)
         return self._index.searcher()
 
     def close(self) -> None:
@@ -1158,7 +1133,10 @@ class TantivyBackend:
         ids = [rid for rid in all_ids if rid != doc_id]
         return ids[:limit] if limit is not None else ids
 
-    def batch_update(self, lock_timeout: float = 30.0) -> WriteBatch:
+    def batch_update(
+        self,
+        lock_timeout: float = 30.0,
+    ) -> WriteBatch | _replica.ChangeBatch:
         """
         Get a batch context manager for bulk index operations.
 
@@ -1171,10 +1149,15 @@ class TantivyBackend:
         Returns:
             WriteBatch context manager
 
+        When nothing is shared between instances, the batch records the changes
+        for all instances instead, see _replica.
+
         Raises:
             SearchIndexLockError: If lock cannot be acquired within timeout
         """
         self._ensure_open()
+        if settings.SHARED_NOTHING:
+            return _replica.ChangeBatch(self)
         return WriteBatch(self, lock_timeout)
 
     def rebuild(
@@ -1185,12 +1168,15 @@ class TantivyBackend:
     ) -> None:
         """
         Rebuild the entire search index from scratch, see _rebuild. When nothing
-        is shared, other instances wait for it and get the new index.
+        is shared, all instances load the rebuilt index.
         """
-        with shared_lock(_replica.LOCK) if settings.SHARED_NOTHING else nullcontext():
+        if settings.SHARED_NOTHING:
+            _replica.rebuild(
+                self,
+                lambda: self._rebuild(documents, iter_wrapper, writer_heap_bytes),
+            )
+        else:
             self._rebuild(documents, iter_wrapper, writer_heap_bytes)
-            if settings.SHARED_NOTHING:
-                _replica.push(self._path)
 
     def _rebuild(
         self,

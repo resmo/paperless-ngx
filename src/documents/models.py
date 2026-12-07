@@ -2471,3 +2471,25 @@ class OcrTemplateZone(models.Model):
 
     def __str__(self) -> str:  # pragma: no cover
         return f"{self.template.name} -> {self.name}"
+
+
+class SearchIndexChange(models.Model):
+    """
+    A change of the search index, when instances share no file system
+    (PAPERLESS_SHARED_NOTHING): every instance applies it to its own copy of
+    the index, see documents.search._replica.
+    """
+
+    class Action(models.TextChoices):
+        UPDATE = "update"
+        REMOVE = "remove"
+        # Every copy loads the snapshot of the rebuilt index
+        REBUILD = "rebuild"
+
+    id = models.BigAutoField(primary_key=True)
+    action = models.CharField(max_length=8, choices=Action.choices)
+    # Not a foreign key, a removed document may be gone
+    document_id = models.IntegerField(null=True)
+
+    def __str__(self) -> str:
+        return f"{self.id}: {self.action} {self.document_id}"

@@ -12,7 +12,8 @@ from documents.search._errors import MultipleSearchQueryErrors
 from documents.search._errors import QueryTooLongError
 from documents.search._errors import SearchQueryError
 from documents.search._errors import search_query_error_messages
-from documents.search._replica import refresh as refresh_index
+from documents.search._replica import catch_up as catch_up_index
+from documents.search._replica import snapshot as snapshot_index
 from documents.search._schema import needs_rebuild
 from documents.search._schema import wipe_index
 
@@ -28,10 +29,11 @@ __all__ = [
     "TantivyBackend",
     "TantivyRelevanceList",
     "WriteBatch",
+    "catch_up_index",
     "get_backend",
     "needs_rebuild",
-    "refresh_index",
     "reset_backend",
     "search_query_error_messages",
+    "snapshot_index",
     "wipe_index",
 ]

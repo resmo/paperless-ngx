@@ -537,11 +537,13 @@ the same PostgreSQL or MariaDB database and the same Redis.
     - The classifier, an uploaded logo and the odd pages of a double sided
       scan waiting for the even ones are kept in `shared/`, archives built
       for share links in `documents/share_link_bundles/`.
-    - Every instance keeps a copy of the search index in its data directory,
-      the latest one is kept in `shared/index/`. Before a search, an instance
-      updates its copy if another instance changed the index. Index updates
-      take turns across all instances and upload the changed files. A new
-      instance downloads the index on start instead of rebuilding it.
+    - Every instance keeps its own copy of the search index in its data
+      directory. Changes of the index are recorded in the database, and before
+      a search an instance applies the changes its copy lacks. The daily index
+      task ([`PAPERLESS_INDEX_TASK_CRON`](#PAPERLESS_INDEX_TASK_CRON)) keeps a
+      snapshot of the index in `shared/index/` and deletes the changes it
+      covers. A new instance starts from the snapshot, and a rebuild reaches
+      all instances through it.
 
     The data directory, the scratch directory and the consumption directory
     stay local to each instance and need not be kept.
@@ -559,6 +561,10 @@ the same PostgreSQL or MariaDB database and the same Redis.
     in the data directory. So when you install or update, stop all instances,
     start one and wait until it is up, then start the others. On Kubernetes,
     use the `Recreate` update strategy, not `RollingUpdate`.
+
+    After restoring a backup of the database, rebuild the search index with
+    [`document_index reindex`](administration.md#index), so the copies of all
+    instances match the database again.
 
     The index of the [AI features](#ai) is not shared: each instance only
     knows the documents it indexed itself, so features that use it do not

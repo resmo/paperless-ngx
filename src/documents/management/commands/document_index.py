@@ -1,15 +1,19 @@
 import logging
+from contextlib import nullcontext
 
 from django.conf import settings
 from django.db import transaction
 
 from documents.management.commands.base import PaperlessCommand
 from documents.models import Document
+from documents.search import catch_up_index
 from documents.search import get_backend
 from documents.search import needs_rebuild
-from documents.search import refresh_index
 from documents.search import reset_backend
 from documents.search import wipe_index
+from documents.search._replica import SNAPSHOT_LOCK
+from documents.search._replica import has_snapshot
+from documents.shared_lock import shared_lock
 
 logger = logging.getLogger("paperless.management.document_index")
 
@@ -60,13 +64,24 @@ class Command(PaperlessCommand):
         )
 
     def handle(self, *args, **options):
-        with transaction.atomic():
+        # When nothing is shared, instances rebuild one at a time, and hold the
+        # lock until the rebuild is committed, see _replica.rebuild
+        with (
+            shared_lock(SNAPSHOT_LOCK) if settings.SHARED_NOTHING else nullcontext(),
+            transaction.atomic(),
+        ):
             if options["command"] == "reindex":
                 if options.get("if_needed"):
                     if settings.SHARED_NOTHING:
-                        # Another instance may have built it already
-                        refresh_index(settings.INDEX_DIR, timeout=-1)
-                    if not needs_rebuild(settings.INDEX_DIR):
+                        # The instances share the snapshot: load it, or build
+                        # it if there is none yet
+                        catch_up_index(get_backend(), timeout=-1)
+                        up_to_date = has_snapshot() and not needs_rebuild(
+                            settings.INDEX_DIR,
+                        )
+                    else:
+                        up_to_date = not needs_rebuild(settings.INDEX_DIR)
+                    if up_to_date:
                         self.stdout.write("Search index is up to date.")
                         return
                 if options.get("recreate"):

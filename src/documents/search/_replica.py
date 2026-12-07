@@ -1,84 +1,256 @@
 """
 The search index when instances share no file system (PAPERLESS_SHARED_NOTHING).
 
-Every instance keeps a local copy of the index, the media storage holds the
-latest one. A writer holds the shared index lock, pulls the latest copy, writes
-and pushes it back with a new version. The version stored with the index tells
-whether a copy is the latest, Redis holds it too, so that readers find out
-without asking the media storage. Readers pull when the version in Redis
-differs from the one of their copy.
+Every instance keeps its own copy of the index and writes only that one. An
+index update does not write the copy, it adds SearchIndexChange rows to the
+database once the transaction it belongs to is committed. Every instance
+applies the rows its copy lacks before it searches. Applying a row reads the
+document from the database, so applying a row again does no harm.
 
-A version is random, never a counter: Redis may lose its data or fall back to
-an older snapshot, and must not bring back a version some copy already has.
+A snapshot of a copy, labelled with the last row it applied, is kept in the
+media storage. A new instance loads it instead of replaying every row, the rows
+it covers are deleted, and it hands a rebuilt index to all instances: a rebuild
+adds a row that has every copy load the snapshot.
 
-Tantivy never changes a segment file once written, so only new segment files
-and the few files written in place (meta.json and the dot files) are copied.
+Tantivy never changes a segment file once written, so storing and loading a
+snapshot only copies new segment files and the few files written in place
+(meta.json and the dot files).
 """
 
 from __future__ import annotations
 
 import logging
-import uuid
 from typing import TYPE_CHECKING
+from typing import Self
 
-from django.conf import settings
-from filelock import Timeout
+import filelock
+from django.db import transaction
+from django.db.models import Max
+from django.db.models import Min
 
 from documents import media_storage
 from documents import shared_lock
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+    from collections.abc import Iterable
     from pathlib import Path
+
+    from documents.models import Document
+    from documents.search._backend import TantivyBackend
 
 logger = logging.getLogger("paperless.search")
 
-LOCK = "search-index"
+# Held while a snapshot is stored or loaded, and for a rebuild
+SNAPSHOT_LOCK = "search-index-snapshot"
+# Held while rows are added: rows become visible in the order of their ids, so
+# no row turns up after an instance applied one with a higher id
+_LOG_LOCK = "search-index-log"
 
-# The version of the local copy
-_VERSION_FILE = ".replica-version"
-# Local to each instance, never copied
+# The last row the local copy applied
+_APPLIED_FILE = ".applied-change"
+# In the snapshot: the last row it applied
+_LABEL_FILE = ".snapshot-change"
+# Local to each instance, never stored
 _LOCAL_FILES = {
     ".tantivy-meta.lock",
     ".tantivy-writer.lock",
     ".tantivy.lock",
-    _VERSION_FILE,
+    _APPLIED_FILE,
 }
 _DOWNLOAD_SUFFIX = ".download"
 
-
-def _stored_dir() -> Path:
-    return media_storage.shared_dir() / "index"
-
-
-def _version_key() -> str:
-    return f"{settings._REDIS_KEY_PREFIX}paperless:search-index-version"
+_UPDATE = "update"
+_REMOVE = "remove"
+_REBUILD = "rebuild"
 
 
-def _announced_version() -> str:
-    """The version in Redis, which may be outdated."""
-    value = shared_lock.redis_client().get(_version_key())
-    return value.decode() if value is not None else ""
+class ChangeBatch:
+    """
+    Takes the place of a WriteBatch: records the changes instead of writing
+    them, see the module docstring.
+    """
+
+    def __init__(self, backend: TantivyBackend):
+        self._backend = backend
+        self._changes: list[tuple[str, int | None]] = []
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        if exc_type is None and self._changes:
+            changes = self._changes
+            transaction.on_commit(lambda: _record(self._backend, changes))
+
+    def add_or_update(self, document: Document) -> None:
+        self._changes.append((_UPDATE, document.root_document_id or document.pk))
+
+    def remove(self, doc_id: int) -> None:
+        self._changes.append((_REMOVE, doc_id))
+
+    def add_or_update_ids(self, ids: Iterable[int]) -> None:
+        self._changes.extend((_UPDATE, doc_id) for doc_id in ids)
 
 
-def _announce(version: str) -> None:
-    shared_lock.redis_client().set(_version_key(), version)
+def _record(backend: TantivyBackend, changes: list[tuple[str, int | None]]) -> None:
+    """Add rows for changes, then apply them to the local copy."""
+    from documents.models import SearchIndexChange
+
+    with shared_lock.shared_lock(_LOG_LOCK):
+        SearchIndexChange.objects.bulk_create(
+            SearchIndexChange(action=action, document_id=document_id)
+            for action, document_id in changes
+        )
+    catch_up(backend)
 
 
-def _local_version(index_dir: Path) -> str | None:
+def _local_lock(index_dir: Path) -> filelock.FileLock:
+    """The lock local writers of the index take turns with, see WriteBatch."""
+    return filelock.FileLock(str(index_dir / ".tantivy.lock"))
+
+
+def _applied(index_dir: Path) -> int | None:
     try:
-        return (index_dir / _VERSION_FILE).read_text()
-    except FileNotFoundError:
+        return int((index_dir / _APPLIED_FILE).read_text())
+    except (FileNotFoundError, ValueError):
         return None
 
 
-def _stored_files() -> tuple[dict[str, Path], str]:
-    """The files of the stored index, and its version."""
-    stored = {path.name: path for path in media_storage.iter_files(_stored_dir())}
-    version = ""
-    if _VERSION_FILE in stored:
-        with media_storage.open_file(stored.pop(_VERSION_FILE)) as f:
-            version = f.read().decode()
-    return stored, version
+def _set_applied(index_dir: Path, change_id: int) -> None:
+    (index_dir / _APPLIED_FILE).write_text(str(change_id))
+
+
+def _changes_after(change_id: int) -> list[tuple[int, str, int | None]]:
+    from documents.models import SearchIndexChange
+
+    return list(
+        SearchIndexChange.objects.filter(id__gt=change_id)
+        .order_by("id")
+        .values_list("id", "action", "document_id"),
+    )
+
+
+def catch_up(backend: TantivyBackend, timeout: float = 5) -> bool:
+    """
+    Apply the rows the local copy lacks. Waits up to timeout seconds for another
+    local process writing the copy, else leaves them for the next call. Returns
+    whether the copy changed.
+    """
+    from documents.models import SearchIndexChange
+
+    index_dir = backend._path
+    last = SearchIndexChange.objects.aggregate(last=Max("id"))["last"]
+    applied = _applied(index_dir)
+    if applied == (last or 0):
+        return False
+    try:
+        with _local_lock(index_dir).acquire(timeout=timeout):
+            return _catch_up(backend, timeout)
+    except filelock.Timeout:
+        logger.info("Search index is being written, searching the local copy")
+    except OSError:
+        logger.exception("Could not load the search index snapshot")
+    return False
+
+
+def _catch_up(backend: TantivyBackend, timeout: float = -1) -> bool:
+    """catch_up, for a caller holding the local lock."""
+    from documents.models import SearchIndexChange
+
+    index_dir = backend._path
+    applied = _applied(index_dir)
+    bounds = SearchIndexChange.objects.aggregate(first=Min("id"), last=Max("id"))
+    if applied is not None and applied > (bounds["last"] or 0):
+        logger.warning(
+            "The search index is ahead of the database, as after restoring a "
+            "backup of it, loading the snapshot. Should this persist, run "
+            "document_index reindex.",
+        )
+        applied = None
+    changes = _changes_after(applied or 0)
+    first = bounds["first"]
+    loaded = False
+    if (
+        applied is None
+        # Rows it lacks were deleted, the snapshot covers them
+        or (first is not None and applied + 1 < first)
+        or any(action == _REBUILD for _, action, _ in changes)
+    ):
+        seen = changes[-1][0] if changes else (applied or 0)
+        label = _load_snapshot(index_dir, timeout)
+        if label is not None:
+            loaded = True
+            applied = label
+            changes = _changes_after(label)
+            # A rebuild after the rows read above may have stored a newer
+            # snapshot than the one loaded: stop before it, the next call
+            # loads that one
+            for i, (change_id, action, _) in enumerate(changes):
+                if action == _REBUILD and change_id > seen:
+                    changes = changes[:i]
+                    break
+    if loaded:
+        backend._load()
+    if changes:
+        _apply(backend, changes)
+        applied = changes[-1][0]
+    _set_applied(index_dir, applied or 0)
+    return loaded or bool(changes)
+
+
+def _apply(backend: TantivyBackend, changes: list[tuple[int, str, int | None]]):
+    from documents.search._backend import WriteBatch
+
+    # The last change of a document decides, an update indexes it as it is now
+    latest = {
+        document_id: action for _, action, document_id in changes if action != _REBUILD
+    }
+    with WriteBatch(backend, lock_timeout=0, locked=True) as batch:
+        for document_id, action in latest.items():
+            if action == _REMOVE:
+                batch.remove(document_id)
+        batch.add_or_update_ids(
+            [
+                document_id
+                for document_id, action in latest.items()
+                if action == _UPDATE
+            ],
+        )
+
+
+def snapshot(backend: TantivyBackend) -> None:
+    """Store a snapshot of the local copy, then delete the rows it covers."""
+    with shared_lock.shared_lock(SNAPSHOT_LOCK), _local_lock(backend._path):
+        _catch_up(backend)
+        _store_snapshot(backend._path)
+
+
+def rebuild(backend: TantivyBackend, build: Callable[[], None]) -> None:
+    """
+    Rebuild the local copy with build, store it as the snapshot and have all
+    copies load it. The row that has them load it is added once the current
+    transaction, if any, is committed: hold SNAPSHOT_LOCK until then, so no
+    other snapshot is stored in between.
+    """
+    from documents.models import SearchIndexChange
+
+    with shared_lock.shared_lock(SNAPSHOT_LOCK), _local_lock(backend._path):
+        # build reads the documents after these rows were added
+        seen = SearchIndexChange.objects.aggregate(last=Max("id"))["last"] or 0
+        build()
+        _set_applied(backend._path, seen)
+        _catch_up(backend)
+        _store_snapshot(backend._path)
+    transaction.on_commit(lambda: _record(backend, [(_REBUILD, None)]))
+
+
+def _snapshot_dir() -> Path:
+    return media_storage.shared_dir() / "index"
+
+
+def has_snapshot() -> bool:
+    return media_storage.exists(_snapshot_dir() / _LABEL_FILE)
 
 
 def _in_order(names: set[str]) -> list[str]:
@@ -101,70 +273,53 @@ def _local_files(index_dir: Path) -> dict[str, Path]:
     }
 
 
-def pull(index_dir: Path) -> bool:
-    """
-    Make the local copy the stored one, if it is older. The caller holds LOCK.
-    Returns whether the local copy changed.
-    """
-    stored, version = _stored_files()
-    # Corrects Redis, should it have lost the version
-    _announce(version)
-    if version == _local_version(index_dir):
-        return False
-    index_dir.mkdir(parents=True, exist_ok=True)
-    if "meta.json" not in stored:
-        # Nothing stored yet, the next write stores the local copy
-        (index_dir / _VERSION_FILE).write_text(version)
-        return False
-    local = _local_files(index_dir)
-    for name in _in_order(set(stored)):
-        if name in local and not _changes(name):
-            continue
-        # Replaced at once, local readers may be opening the file
-        download = index_dir / f"{name}{_DOWNLOAD_SUFFIX}"
-        media_storage.copy(stored[name], download)
-        download.replace(index_dir / name)
-    for name in local.keys() - stored.keys():
-        local[name].unlink()
-    (index_dir / _VERSION_FILE).write_text(version)
-    return True
+def _stored_files() -> dict[str, Path]:
+    return {path.name: path for path in media_storage.iter_files(_snapshot_dir())}
 
 
-def push(index_dir: Path) -> None:
-    """Store the local copy as the latest one. The caller holds LOCK."""
-    stored, _ = _stored_files()
+def _store_snapshot(index_dir: Path) -> None:
+    """
+    Store the local copy as the snapshot. The caller holds SNAPSHOT_LOCK and
+    the local lock. Should storing stop half way, the snapshot is still the
+    old one, or the new one labelled with the old label, whose rows a copy
+    loading it applies again.
+    """
+    from documents.models import SearchIndexChange
+
+    stored = _stored_files()
     local = _local_files(index_dir)
     for name in _in_order(set(local)):
         if name in stored and not _changes(name):
             continue
-        media_storage.copy(local[name], _stored_dir() / name)
-    for name in stored.keys() - local.keys():
-        media_storage.delete(_stored_dir() / name)
-    # Stored last, so the version only names a complete index
-    version = uuid.uuid4().hex
-    (index_dir / _VERSION_FILE).write_text(version)
-    media_storage.copy(index_dir / _VERSION_FILE, _stored_dir() / _VERSION_FILE)
-    _announce(version)
+        media_storage.copy(local[name], _snapshot_dir() / name)
+    for name in stored.keys() - local.keys() - {_LABEL_FILE}:
+        media_storage.delete(_snapshot_dir() / name)
+    label = _applied(index_dir) or 0
+    media_storage.copy(index_dir / _APPLIED_FILE, _snapshot_dir() / _LABEL_FILE)
+    # The row label stays, so a copy that applied it finds no rows missing
+    SearchIndexChange.objects.filter(id__lt=label).delete()
 
 
-def forget(index_dir: Path) -> None:
-    """Have the next pull replace the local copy, for example after a failed push."""
-    (index_dir / _VERSION_FILE).unlink(missing_ok=True)
-
-
-def refresh(index_dir: Path, timeout: float = 5) -> bool:
+def _load_snapshot(index_dir: Path, timeout: float) -> int | None:
     """
-    Pull a newer stored copy, if there is one. Waits up to timeout seconds for
-    a writer to finish, else keeps the local copy for now. Returns whether the
-    local copy changed.
+    Make the local copy the snapshot, returning its label, None if there is no
+    snapshot. The caller holds the local lock.
     """
-    if _announced_version() == _local_version(index_dir):
-        return False
-    try:
-        with shared_lock.shared_lock(LOCK, timeout):
-            return pull(index_dir)
-    except Timeout:
-        logger.info("Search index is being written, searching the local copy")
-    except OSError:
-        logger.exception("Could not pull the search index, searching the local copy")
-    return False
+    with shared_lock.shared_lock(SNAPSHOT_LOCK, timeout):
+        stored = _stored_files()
+        if _LABEL_FILE not in stored:
+            return None
+        with media_storage.open_file(stored.pop(_LABEL_FILE)) as f:
+            label = int(f.read())
+        index_dir.mkdir(parents=True, exist_ok=True)
+        local = _local_files(index_dir)
+        for name in _in_order(set(stored)):
+            if name in local and not _changes(name):
+                continue
+            # Replaced at once, local readers may be opening the file
+            download = index_dir / f"{name}{_DOWNLOAD_SUFFIX}"
+            media_storage.copy(stored[name], download)
+            download.replace(index_dir / name)
+        for name in local.keys() - stored.keys():
+            local[name].unlink()
+        return label

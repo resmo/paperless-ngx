@@ -19,6 +19,7 @@ import pytest
 from django.core.files.storage import storages
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.management import call_command
+from django.db import transaction
 
 from documents import media_storage
 from documents import tasks
@@ -28,10 +29,12 @@ from documents.consumer import ConsumerError
 from documents.data_models import ConsumableDocument
 from documents.data_models import DocumentSource
 from documents.models import Document
+from documents.models import SearchIndexChange
 from documents.models import ShareLink
 from documents.models import ShareLinkBundle
 from documents.search import TantivyBackend
 from documents.search import get_backend
+from documents.search import reset_backend
 from documents.tests.test_consumer import CopyParser
 from documents.tests.test_consumer import FaultyParser
 from paperless.models import ApplicationConfiguration
@@ -39,6 +42,7 @@ from paperless_testing.factories import DocumentFactory
 from paperless_testing.samples import SIMPLE_DIGITAL_PDF
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from collections.abc import Iterator
 
     from django.core.files.storage import Storage
@@ -340,22 +344,32 @@ class TestSharedFiles:
             assert b"".join(response.streaming_content) == f.read()
 
 
-@pytest.mark.django_db
+# Real transactions: changes of the index are added once they are committed
+@pytest.mark.django_db(transaction=True)
 @pytest.mark.usefixtures("shared_nothing")
 class TestSearchIndex:
-    """Two instances, each with its own index directory."""
+    """Instances, each with its own copy of the index."""
 
     @pytest.fixture
-    def instances(self, tmp_path: Path) -> Iterator[list[TantivyBackend]]:
-        backends = []
-        for name in ("a", "b"):
-            (tmp_path / name).mkdir()
-            backend = TantivyBackend(path=tmp_path / name)
+    def new_instance(self, tmp_path: Path) -> Iterator[Callable[[], TantivyBackend]]:
+        backends: list[TantivyBackend] = []
+
+        def start() -> TantivyBackend:
+            backend = TantivyBackend(path=tmp_path / f"instance-{len(backends)}")
             backend.open()
             backends.append(backend)
-        yield backends
+            return backend
+
+        yield start
         for backend in backends:
             backend.close()
+
+    @pytest.fixture
+    def instances(
+        self,
+        new_instance: Callable[[], TantivyBackend],
+    ) -> list[TantivyBackend]:
+        return [new_instance(), new_instance()]
 
     def test_writes_reach_other_instances(self, instances: list[TantivyBackend]):
         """
@@ -382,10 +396,58 @@ class TestSearchIndex:
         assert b.search_ids("banana", None) == []
         assert b.search_ids("apple", None) == [first.pk]
 
+    def test_changes_reach_others_once_committed(
+        self,
+        instances: list[TantivyBackend],
+    ):
+        """
+        GIVEN:
+            - Two instances
+        WHEN:
+            - One indexes a document in a transaction
+        THEN:
+            - The other finds it once the transaction is committed, not before
+        """
+        a, b = instances
+        document = DocumentFactory(content="apple")
+
+        with transaction.atomic():
+            a.add_or_update(document)
+            assert b.search_ids("apple", None) == []
+
+        assert b.search_ids("apple", None) == [document.pk]
+
+    def test_new_instance_starts_from_the_snapshot(
+        self,
+        instances: list[TantivyBackend],
+        new_instance: Callable[[], TantivyBackend],
+    ):
+        """
+        GIVEN:
+            - Documents indexed before the daily snapshot, and one after it
+        WHEN:
+            - A new instance and one that has not searched since start search
+        THEN:
+            - Both find all documents
+            - The changes the snapshot covers are deleted
+        """
+        a, b = instances
+        documents = [DocumentFactory(content="apple") for _ in range(3)]
+        a.add_or_update(documents[0])
+        a.add_or_update(documents[1])
+
+        tasks.index_optimize()
+        a.add_or_update(documents[2])
+
+        assert SearchIndexChange.objects.count() == 2
+        expected = sorted(document.pk for document in documents)
+        for backend in (new_instance(), b):
+            assert sorted(backend.search_ids("apple", None)) == expected
+
     def test_rebuild_reaches_other_instances(
         self,
         instances: list[TantivyBackend],
-        tmp_path: Path,
+        new_instance: Callable[[], TantivyBackend],
     ):
         """
         GIVEN:
@@ -395,118 +457,99 @@ class TestSearchIndex:
             - A new instance starts
         THEN:
             - No instance finds the document anymore
-            - The stored index has no files of the old one
         """
         a, b = instances
         removed = DocumentFactory(content="apple")
         a.add_or_update(removed)
+        assert b.search_ids("apple", None) == [removed.pk]
         kept = DocumentFactory(content="apple")
 
         b.rebuild(Document.objects.filter(pk=kept.pk))
 
-        (tmp_path / "c").mkdir()
-        c = TantivyBackend(path=tmp_path / "c")
-        c.open()
-        for backend in (a, b, c):
+        for backend in (a, b, new_instance()):
             assert backend.search_ids("apple", None) == [kept.pk]
-        c.close()
-        stored = set(_stored_names(media_storage.shared_dir() / "index"))
-        local = {
-            p.name
-            for p in (tmp_path / "b").iterdir()
-            if not p.name.startswith(".tantivy")
-        }
-        assert stored == local
 
-    def test_new_instance_pulls_instead_of_rebuilding(
+    def test_new_instance_loads_instead_of_rebuilding(
         self,
         instances: list[TantivyBackend],
-        paperless_dirs: PaperlessDirs,
+        settings: Settings,
+        tmp_path: Path,
     ):
         """
         GIVEN:
-            - An index written by another instance
+            - The index of one instance
         WHEN:
-            - A new instance checks at startup whether to rebuild its index
+            - Two new instances check at startup whether to rebuild their index
         THEN:
-            - It pulls the stored index instead of rebuilding it
+            - The first builds it, as no instance stored it yet
+            - The second loads it
         """
         a, _ = instances
         document = DocumentFactory(content="apple")
         a.add_or_update(document)
-        stdout = io.StringIO()
+        outputs = []
 
-        call_command("document_index", "reindex", "--if-needed", stdout=stdout)
+        for name in ("first", "second"):
+            settings.INDEX_DIR = tmp_path / name
+            reset_backend()
+            stdout = io.StringIO()
+            call_command("document_index", "reindex", "--if-needed", stdout=stdout)
+            outputs.append(stdout.getvalue())
 
-        assert "up to date" in stdout.getvalue()
+        assert "up to date" not in outputs[0]
+        assert "up to date" in outputs[1]
         assert get_backend().search_ids("apple", None) == [document.pk]
 
-    @pytest.mark.parametrize("lost", ["all", "latest"])
-    def test_lost_redis_state_loses_no_update(
+    def test_copy_ahead_of_the_database_loads_the_snapshot(
         self,
         instances: list[TantivyBackend],
-        shared_nothing: FakeRedis,
-        lost: str,
+        caplog: pytest.LogCaptureFixture,
     ):
         """
         GIVEN:
-            - Two instances with the same copy of the index
-            - One indexes a document, then Redis loses all its data, or falls
-              back to a snapshot from before that write
+            - A snapshot
+            - A copy that applied changes the database does not have, as after
+              restoring an older backup of it
         WHEN:
-            - The other instance indexes a document
+            - Another document is indexed, and the copy searches
         THEN:
-            - Both instances find both documents
+            - It loads the snapshot and applies the changes after it
         """
         a, b = instances
-        a.add_or_update(DocumentFactory(content="apple"))
-        assert b.search_ids("apple", None) != []
-        snapshot = dict(shared_nothing.values)
-        banana = DocumentFactory(content="banana")
-        a.add_or_update(banana)
-        shared_nothing.values = {} if lost == "all" else snapshot
+        document = DocumentFactory(content="apple")
+        a.add_or_update(document)
+        tasks.index_optimize()
+        (b._path / ".applied-change").write_text("1000000")
+        later = DocumentFactory(content="apple")
+        a.add_or_update(later)
 
-        cherry = DocumentFactory(content="cherry")
-        b.add_or_update(cherry)
+        assert sorted(b.search_ids("apple", None)) == sorted([document.pk, later.pk])
+        assert "ahead of the database" in caplog.text
 
-        for backend in instances:
-            assert backend.search_ids("banana", None) == [banana.pk]
-            assert backend.search_ids("cherry", None) == [cherry.pk]
-
-    @pytest.mark.parametrize("step", ["fetch", "store"])
-    def test_failed_update_is_retried(
+    def test_snapshot_failing_to_load_is_loaded_later(
         self,
-        instances: list[TantivyBackend],
+        new_instance: Callable[[], TantivyBackend],
         mocker: MockerFixture,
-        step: str,
     ):
         """
         GIVEN:
-            - The media storage fails while the latest index is fetched, or
-              while the update is stored
+            - A snapshot
         WHEN:
-            - A document is indexed
+            - A new instance cannot load it
         THEN:
-            - The update is scheduled again
-            - No instance has it until then, the next write starts from the
-              stored copy
+            - It searches its empty copy, and loads the snapshot on the next search
         """
-        a, b = instances
-        b.add_or_update(DocumentFactory(content="banana"))
-        if step == "store":
-            assert a.search_ids("banana", None) != []
+        document = DocumentFactory(content="apple")
+        get_backend().add_or_update(document)
+        tasks.index_optimize()
         failing = mocker.patch.object(
             media_storage,
             "copy",
             side_effect=OSError("down"),
         )
-        retry = mocker.patch("documents.tasks.index_document.apply_async")
-        document = DocumentFactory(content="apple")
 
-        a.add_or_update(document)
+        c = new_instance()
+        assert c.search_ids("apple", None) == []
 
-        retry.assert_called_once_with(args=[document.pk], countdown=60)
         mocker.stop(failing)
-        for backend in instances:
-            assert backend.search_ids("apple", None) == []
-            assert backend.search_ids("banana", None) != []
+        assert c.search_ids("apple", None) == [document.pk]

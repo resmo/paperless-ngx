@@ -90,6 +90,14 @@ logger = logging.getLogger("paperless.tasks")
 
 @shared_task
 def index_optimize() -> None:
+    if settings.SHARED_NOTHING:
+        from documents.search import get_backend
+        from documents.search import snapshot_index
+
+        # Lets new instances start from it and deletes the changes it covers
+        snapshot_index(get_backend())
+        logger.info("Stored a snapshot of the search index")
+        return
     logger.info(
         "index_optimize is a no-op — Tantivy manages segment merging automatically.",
     )

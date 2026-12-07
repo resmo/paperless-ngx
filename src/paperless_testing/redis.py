@@ -25,19 +25,11 @@ class FakeLock:
 
 
 class FakeRedis:
-    """Enough of a Redis client for shared locks and values."""
+    """Enough of a Redis client for shared locks."""
 
     def __init__(self) -> None:
         self.locks: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)
-        self.values: dict[str, str] = {}
         self.renewals = 0
 
     def lock(self, name: str, *, blocking_timeout: float | None, **kwargs) -> FakeLock:
         return FakeLock(self, name, blocking_timeout)
-
-    def get(self, key: str) -> bytes | None:
-        value = self.values.get(key)
-        return None if value is None else value.encode()
-
-    def set(self, key: str, value: str) -> None:
-        self.values[key] = value

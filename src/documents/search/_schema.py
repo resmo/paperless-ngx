@@ -338,6 +338,10 @@ def wipe_index(index_dir: Path) -> None:
         index_dir: Path to the search index directory to clear
     """
     for child in index_dir.iterdir():
+        if child.name == ".tantivy.lock":
+            # The file lock of the writers, deleting it would let a writer in
+            # while another holds it
+            continue
         if child.is_dir():
             shutil.rmtree(child)
         else:
