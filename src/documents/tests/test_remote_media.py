@@ -102,6 +102,52 @@ class TestServeFiles:
         with remote_media.open("documents/thumbnails/0000001.webp") as f:
             assert b"".join(response.streaming_content) == f.read()
 
+    def test_thumbnail_revalidation_uses_the_cache(
+        self,
+        admin_client: APIClient,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - A thumbnail that was requested before
+        WHEN:
+            - It is requested again with its Last-Modified date
+        THEN:
+            - Not Modified is returned without asking the storage
+        """
+        url = f"/api/documents/{remote_sample_doc.pk}/thumb/"
+        last_modified = admin_client.get(url)["Last-Modified"]
+        exists = mocker.spy(remote_media, "exists")
+        modified_time = mocker.spy(remote_media, "get_modified_time")
+
+        response = admin_client.get(url, headers={"If-Modified-Since": last_modified})
+
+        assert response.status_code == 304
+        exists.assert_not_called()
+        modified_time.assert_not_called()
+
+    def test_missing_thumbnail(
+        self,
+        admin_client: APIClient,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+    ):
+        """
+        GIVEN:
+            - A document whose thumbnail is not stored
+        WHEN:
+            - The thumbnail is requested
+        THEN:
+            - Not Found is returned
+        """
+        remote_media.delete("documents/thumbnails/0000001.webp")
+
+        response = admin_client.get(f"/api/documents/{remote_sample_doc.pk}/thumb/")
+
+        assert response.status_code == 404
+
     def test_metadata(
         self,
         admin_client: APIClient,

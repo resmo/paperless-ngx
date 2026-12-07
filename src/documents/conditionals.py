@@ -137,8 +137,6 @@ def thumbnail_last_modified(request: Request, pk: int) -> datetime | None:
         doc = resolve_effective_document_by_pk(pk, request).document
         if doc is None:
             return None
-        if not media_storage.exists(doc.thumbnail_path):
-            return None
         # Use the effective document id for cache key
         doc_key = get_thumbnail_modified_key(doc.id)
 
@@ -147,9 +145,10 @@ def thumbnail_last_modified(request: Request, pk: int) -> datetime | None:
             cache.touch(doc_key, CACHE_50_MINUTES)
             return cache_hit
 
-        # No cache, get the timestamp and cache the datetime
+        # No cache, get the timestamp and cache the datetime. A missing
+        # thumbnail raises OSError.
         last_modified = media_storage.modified_time(doc.thumbnail_path)
         cache.set(doc_key, last_modified, CACHE_50_MINUTES)
         return last_modified
-    except (Document.DoesNotExist, OSError):  # pragma: no cover
+    except (Document.DoesNotExist, OSError):
         return None
