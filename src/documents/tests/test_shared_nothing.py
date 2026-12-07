@@ -7,13 +7,17 @@ the remote_media fixture, and Redis, faked by the shared_nothing fixture.
 from __future__ import annotations
 
 import datetime as dt
+import io
 import os
 import shutil
+import zipfile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pikepdf
 import pytest
+from django.core.files.storage import storages
+from django.core.files.uploadedfile import SimpleUploadedFile
 
 from documents import media_storage
 from documents import tasks
@@ -23,6 +27,8 @@ from documents.consumer import ConsumerError
 from documents.data_models import ConsumableDocument
 from documents.data_models import DocumentSource
 from documents.models import Document
+from documents.models import ShareLink
+from documents.models import ShareLinkBundle
 from documents.tests.test_consumer import CopyParser
 from documents.tests.test_consumer import FaultyParser
 from paperless_testing.samples import SIMPLE_DIGITAL_PDF
@@ -31,8 +37,10 @@ if TYPE_CHECKING:
     from django.core.files.storage import Storage
     from pytest_django.fixtures import Settings
     from pytest_mock import MockerFixture
+    from rest_framework.test import APIClient
 
     from paperless_testing.dirs import PaperlessDirs
+    from paperless_testing.redis import FakeRedis
 
 SAMPLE_DIR = Path(__file__).parent / "samples"
 
@@ -216,3 +224,78 @@ class TestClassifier:
         media_storage.delete(media_storage.shared_dir() / "classification_model.pickle")
 
         assert load_classifier() is None
+
+
+@pytest.mark.django_db
+class TestSharedFiles:
+    def test_share_link_bundles_are_stored(
+        self,
+        remote_sample_doc: Document,
+        remote_media: Storage,
+        shared_nothing: FakeRedis,
+        rest_api_client: APIClient,
+    ):
+        """
+        GIVEN:
+            - A share link bundle
+        WHEN:
+            - It is built, downloaded and deleted
+        THEN:
+            - Its file is in the media storage and served from there
+        """
+        bundle = ShareLinkBundle.objects.create(
+            slug="shared",
+            file_version=ShareLink.FileVersion.ORIGINAL,
+        )
+        bundle.documents.set([remote_sample_doc])
+
+        tasks.build_share_link_bundle(bundle.pk)
+
+        name = "documents/share_link_bundles/shared.zip"
+        assert remote_media.exists(name)
+        bundle.refresh_from_db()
+        assert bundle.size_bytes == remote_media.size(name)
+        response = rest_api_client.get("/share/shared/")
+        assert response.status_code == 200
+        with zipfile.ZipFile(io.BytesIO(b"".join(response.streaming_content))) as z:
+            assert len(z.namelist()) == 1
+
+        bundle.delete()
+
+        assert not remote_media.exists(name)
+
+    @pytest.mark.usefixtures("shared_nothing")
+    def test_logo_is_shared(
+        self,
+        admin_client: APIClient,
+        paperless_dirs: PaperlessDirs,
+        settings: Settings,
+    ):
+        """
+        GIVEN:
+            - A logo uploaded to one instance
+        WHEN:
+            - Another instance, without the file, serves it
+        THEN:
+            - The logo is fetched from the media storage
+        """
+        # As in the settings; this replaces the media storage with a new one
+        settings.STORAGES = {
+            **settings.STORAGES,
+            "default": {"BACKEND": "documents.media_storage.SharedFileSystemStorage"},
+        }
+        logo = (SAMPLE_DIR / "simple.jpg").read_bytes()
+        response = admin_client.patch(
+            "/api/config/1/",
+            {"app_logo": SimpleUploadedFile("simple.jpg", logo, "image/jpeg")},
+            format="multipart",
+        )
+        assert response.status_code == 200
+        assert storages["media"].exists("shared/logo/simple.jpg")
+        shutil.rmtree(paperless_dirs.media_dir / "logo")
+
+        response = admin_client.get("/logo/simple.jpg")
+
+        assert response.status_code == 200
+        with storages["media"].open("shared/logo/simple.jpg") as f:
+            assert b"".join(response.streaming_content) == f.read()

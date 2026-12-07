@@ -1,6 +1,5 @@
 import datetime
 import logging
-import shutil
 import threading
 import uuid
 import zipfile
@@ -992,9 +991,7 @@ def build_share_link_bundle(bundle_id: int) -> None:
             if bundle.file_version == ShareLink.FileVersion.ARCHIVE
             else OriginalsOnlyStrategy
         )
-        output_dir = settings.SHARE_LINK_BUNDLE_DIR
-        output_dir.mkdir(parents=True, exist_ok=True)
-        final_path = (output_dir / f"{bundle.slug}.zip").resolve()
+        final_path = (settings.SHARE_LINK_BUNDLE_DIR / f"{bundle.slug}.zip").resolve()
 
         with TemporaryDirectory(dir=settings.SCRATCH_DIR) as tmp_dir:
             temp_zip_path = Path(tmp_dir) / "bundle.zip"
@@ -1003,11 +1000,10 @@ def build_share_link_bundle(bundle_id: int) -> None:
                 for document in documents:
                     strategy.add_document(document)
 
-            final_path.unlink(missing_ok=True)
-            shutil.move(temp_zip_path, final_path)
+            media_storage.move(temp_zip_path, final_path)
 
         bundle.file_path = f"{bundle.slug}.zip"
-        bundle.size_bytes = final_path.stat().st_size
+        bundle.size_bytes = media_storage.size(final_path)
         bundle.status = ShareLinkBundle.Status.READY
         bundle.built_at = timezone.now()
         bundle.last_error = None

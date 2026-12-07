@@ -257,6 +257,10 @@ if _MEDIA_STORAGE is not None:
 SHARED_NOTHING = get_bool_from_env("PAPERLESS_SHARED_NOTHING")
 if SHARED_NOTHING and _MEDIA_STORAGE is None:
     raise ImproperlyConfigured("PAPERLESS_SHARED_NOTHING needs PAPERLESS_S3_BUCKET")
+if SHARED_NOTHING:
+    STORAGES["default"] = {
+        "BACKEND": "documents.media_storage.SharedFileSystemStorage",
+    }
 
 _CELERY_REDIS_URL, _CHANNELS_REDIS_URL = parse_redis_url(
     os.getenv("PAPERLESS_REDIS", None),

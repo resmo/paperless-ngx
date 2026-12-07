@@ -5202,7 +5202,7 @@ class SharedLinkView(View):
         if (
             bundle.status == ShareLinkBundle.Status.FAILED
             or file_path is None
-            or not file_path.exists()
+            or not media_storage.exists(file_path)
         ):
             return HttpResponse(
                 _(
@@ -5211,7 +5211,10 @@ class SharedLinkView(View):
                 status=status.HTTP_503_SERVICE_UNAVAILABLE,
             )
 
-        response = FileResponse(file_path.open("rb"), content_type="application/zip")
+        response = FileResponse(
+            media_storage.open_file(file_path),
+            content_type="application/zip",
+        )
         short_slug = bundle.slug[:12]
         download_name = f"paperless-share-{short_slug}.zip"
         filename_normalized = (

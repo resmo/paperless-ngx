@@ -1333,9 +1333,9 @@ class ShareLinkBundle(models.Model):
         return absolute_path
 
     def remove_file(self) -> None:
-        if self.absolute_file_path is not None and self.absolute_file_path.exists():
+        if self.absolute_file_path is not None:
             try:
-                self.absolute_file_path.unlink()
+                media_storage.delete(self.absolute_file_path)
             except OSError:
                 pass
 

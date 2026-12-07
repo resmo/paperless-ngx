@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING
 
 from django.conf import settings
 from django.core.files import File
+from django.core.files.storage import FileSystemStorage
 from django.core.files.storage import storages
 
 from documents.utils import compute_checksum
@@ -59,7 +60,7 @@ def _name(path: Path) -> str | None:
     path = Path(path).resolve()
     directories = [settings.ORIGINALS_DIR, settings.ARCHIVE_DIR, settings.THUMBNAIL_DIR]
     if settings.SHARED_NOTHING:
-        directories += [transfer_dir(), shared_dir()]
+        directories += [transfer_dir(), shared_dir(), settings.SHARE_LINK_BUNDLE_DIR]
     for directory in directories:
         if path.is_relative_to(Path(directory).resolve()):
             return path.relative_to(Path(settings.MEDIA_ROOT).resolve()).as_posix()
@@ -245,3 +246,32 @@ def iter_files(directory: Path) -> Iterator[Path]:
             yield from walk(f"{prefix}/{sub_dir}")
 
     yield from walk(prefix)
+
+
+class SharedFileSystemStorage(FileSystemStorage):
+    """
+    The default storage, used for the application logo, when instances share
+    no file system: files are kept in the media storage too, and fetched from
+    there by an instance that does not have them yet.
+    """
+
+    def _stored(self, name: str) -> Path:
+        return shared_dir() / name
+
+    def _save(self, name, content):
+        name = super()._save(name, content)
+        copy(Path(super().path(name)), self._stored(name))
+        return name
+
+    def path(self, name):
+        path = Path(super().path(name))
+        if not path.is_file() and exists(self._stored(name)):
+            copy(self._stored(name), path)
+        return str(path)
+
+    def exists(self, name):
+        return super().exists(name) or exists(self._stored(name))
+
+    def delete(self, name):
+        super().delete(name)
+        delete(self._stored(name))
