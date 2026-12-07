@@ -450,7 +450,8 @@ RustFS, Garage or Ceph, instead of in `PAPERLESS_MEDIA_ROOT`.
 
 Everything else stays local: the data directory, and in the media root the
 lock file, an uploaded logo and the archives built for share links. The
-webserver and the task workers still need to share these directories.
+webserver and the task workers still need to share these directories, unless
+you set [`PAPERLESS_SHARED_NOTHING`](#PAPERLESS_SHARED_NOTHING).
 
 !!! warning
 
@@ -518,6 +519,44 @@ write and delete objects in it.
 (`http://host/bucket/`) or `auto`. Many self-hosted services need `path`.
 
     Defaults to `auto`.
+
+#### [`PAPERLESS_SHARED_NOTHING=<bool>`](#PAPERLESS_SHARED_NOTHING) {#PAPERLESS_SHARED_NOTHING}
+
+: Run several Paperless instances that share no directories, for example
+replicas on Kubernetes without a shared volume. Needs
+[`PAPERLESS_S3_BUCKET`](#PAPERLESS_S3_BUCKET), and all instances must use
+the same PostgreSQL or MariaDB database and the same Redis.
+
+    What the instances would share through directories goes through the
+    bucket and Redis instead:
+
+    - The lock file in the media root becomes a lock in Redis.
+    - Files to consume, such as uploads, mail attachments and files from the
+      consumption directory, move to `transfer/` in the bucket until a task
+      worker has consumed them. A file that fails to consume stays there.
+    - The classifier, an uploaded logo and the odd pages of a double sided
+      scan waiting for the even ones are kept in `shared/`, archives built
+      for share links in `documents/share_link_bundles/`.
+    - Every instance keeps a copy of the search index in its data directory,
+      the latest one is kept in `shared/index/`. Before a search, an instance
+      updates its copy if another instance changed the index. Index updates
+      take turns across all instances and upload the changed files. A new
+      instance downloads the index on start instead of rebuilding it.
+
+    The data directory, the scratch directory and the consumption directory
+    stay local to each instance and need not be kept.
+
+    Only one instance may run the consumer, which watches the consumption
+    directory, and the task scheduler. In the Docker image, set
+    [`PAPERLESS_CONSUMER_DISABLE`](#PAPERLESS_CONSUMER_DISABLE) and
+    [`PAPERLESS_SCHEDULER_DISABLE`](#PAPERLESS_SCHEDULER_DISABLE) on all
+    other instances.
+
+    The index of the [AI features](#ai) is not shared: each instance only
+    knows the documents it indexed itself, so features that use it do not
+    work reliably with several instances.
+
+    Defaults to false.
 
 ## Logging
 
@@ -1484,6 +1523,13 @@ be used with caution!
 
 : If set (to anything), this completely disables the directory-based consumer in docker. If you don't plan to consume documents
 via the consumption directory, you can disable the consumer to save resources.
+
+#### [`PAPERLESS_SCHEDULER_DISABLE`](#PAPERLESS_SCHEDULER_DISABLE) {#PAPERLESS_SCHEDULER_DISABLE}
+
+: If set (to anything), this disables the task scheduler in docker, which starts
+periodic tasks such as fetching mail or training the classifier. Only use this
+when another instance runs the scheduler, see
+[`PAPERLESS_SHARED_NOTHING`](#PAPERLESS_SHARED_NOTHING).
 
 #### [`PAPERLESS_CONSUMER_DELETE_DUPLICATES=<bool>`](#PAPERLESS_CONSUMER_DELETE_DUPLICATES) {#PAPERLESS_CONSUMER_DELETE_DUPLICATES}
 

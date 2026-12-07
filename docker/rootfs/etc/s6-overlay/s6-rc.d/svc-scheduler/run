@@ -1,6 +1,13 @@
 #!/command/with-contenv /usr/bin/bash
 # shellcheck shell=bash
 
+if [[ -n "${PAPERLESS_SCHEDULER_DISABLE}" ]]; then
+	echo "[svc-scheduler] Scheduler is disabled, exiting"
+	# https://skarnet.org/software/s6/s6-svc.html
+	s6-svc -Od .
+	exit 0
+fi
+
 cd ${PAPERLESS_SRC_DIR}
 
 # Django system checks already ran once in init-system-checks, skip repeating them
