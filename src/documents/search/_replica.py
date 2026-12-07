@@ -59,6 +59,9 @@ _LOCAL_FILES = {
     _APPLIED_FILE,
 }
 _DOWNLOAD_SUFFIX = ".download"
+# Rows applied per call: after a bulk import elsewhere, the copy catches up over
+# several searches instead of indexing everything within one request
+_BATCH_SIZE = 500
 
 _UPDATE = "update"
 _REMOVE = "remove"
@@ -81,7 +84,11 @@ class ChangeBatch:
     def __exit__(self, exc_type, exc_val, exc_tb) -> None:
         if exc_type is None and self._changes:
             changes = self._changes
-            transaction.on_commit(lambda: _record(self._backend, changes))
+            # robust: a failure must not keep later hooks, as file moves, from running
+            transaction.on_commit(
+                lambda: _record(self._backend, changes),
+                robust=True,
+            )
 
     def add_or_update(self, document: Document) -> None:
         self._changes.append((_UPDATE, document.root_document_id or document.pk))
@@ -127,15 +134,14 @@ def _changes_after(change_id: int) -> list[tuple[int, str, int | None]]:
     return list(
         SearchIndexChange.objects.filter(id__gt=change_id)
         .order_by("id")
-        .values_list("id", "action", "document_id"),
+        .values_list("id", "action", "document_id")[:_BATCH_SIZE],
     )
 
 
-def catch_up(backend: TantivyBackend, timeout: float = 5) -> bool:
+def catch_up(backend: TantivyBackend, timeout: float = 5) -> None:
     """
     Apply the rows the local copy lacks. Waits up to timeout seconds for another
-    local process writing the copy, else leaves them for the next call. Returns
-    whether the copy changed.
+    local process writing the copy, else leaves them for the next call.
     """
     from documents.models import SearchIndexChange
 
@@ -143,25 +149,24 @@ def catch_up(backend: TantivyBackend, timeout: float = 5) -> bool:
     last = SearchIndexChange.objects.aggregate(last=Max("id"))["last"]
     applied = _applied(index_dir)
     if applied == (last or 0):
-        return False
+        return
     try:
         with _local_lock(index_dir).acquire(timeout=timeout):
-            return _catch_up(backend, timeout)
+            _catch_up(backend, timeout)
     except filelock.Timeout:
         logger.info("Search index is being written, searching the local copy")
     except OSError:
         logger.exception("Could not load the search index snapshot")
-    return False
 
 
-def _catch_up(backend: TantivyBackend, timeout: float = -1) -> bool:
+def _catch_up(backend: TantivyBackend, timeout: float = -1) -> None:
     """catch_up, for a caller holding the local lock."""
     from documents.models import SearchIndexChange
 
     index_dir = backend._path
     applied = _applied(index_dir)
-    bounds = SearchIndexChange.objects.aggregate(first=Min("id"), last=Max("id"))
-    if applied is not None and applied > (bounds["last"] or 0):
+    last = SearchIndexChange.objects.aggregate(last=Max("id"))["last"]
+    if applied is not None and applied > (last or 0):
         logger.warning(
             "The search index is ahead of the database, as after restoring a "
             "backup of it, loading the snapshot. Should this persist, run "
@@ -169,7 +174,8 @@ def _catch_up(backend: TantivyBackend, timeout: float = -1) -> bool:
         )
         applied = None
     changes = _changes_after(applied or 0)
-    first = bounds["first"]
+    # Read after the changes: rows deleted before then show up as a gap
+    first = SearchIndexChange.objects.aggregate(first=Min("id"))["first"]
     loaded = False
     if (
         applied is None
@@ -196,7 +202,6 @@ def _catch_up(backend: TantivyBackend, timeout: float = -1) -> bool:
         _apply(backend, changes)
         applied = changes[-1][0]
     _set_applied(index_dir, applied or 0)
-    return loaded or bool(changes)
 
 
 def _apply(backend: TantivyBackend, changes: list[tuple[int, str, int | None]]):
@@ -242,7 +247,7 @@ def rebuild(backend: TantivyBackend, build: Callable[[], None]) -> None:
         _set_applied(backend._path, seen)
         _catch_up(backend)
         _store_snapshot(backend._path)
-    transaction.on_commit(lambda: _record(backend, [(_REBUILD, None)]))
+    transaction.on_commit(lambda: _record(backend, [(_REBUILD, None)]), robust=True)
 
 
 def _snapshot_dir() -> Path:

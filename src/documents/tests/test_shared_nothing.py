@@ -33,6 +33,7 @@ from documents.models import SearchIndexChange
 from documents.models import ShareLink
 from documents.models import ShareLinkBundle
 from documents.search import TantivyBackend
+from documents.search import _replica
 from documents.search import get_backend
 from documents.search import reset_backend
 from documents.tests.test_consumer import CopyParser
@@ -416,6 +417,82 @@ class TestSearchIndex:
             assert b.search_ids("apple", None) == []
 
         assert b.search_ids("apple", None) == [document.pk]
+
+    def test_failing_to_record_runs_later_commit_hooks(
+        self,
+        instances: list[TantivyBackend],
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - Recording index changes fails, as when Redis is down
+        WHEN:
+            - A transaction indexes a document and registers another commit hook
+        THEN:
+            - The commit succeeds and the other hook still runs
+        """
+        a, _ = instances
+        mocker.patch.object(_replica, "_record", side_effect=ConnectionError)
+        hook = mocker.Mock()
+
+        with transaction.atomic():
+            a.add_or_update(DocumentFactory(content="apple"))
+            transaction.on_commit(hook)
+
+        hook.assert_called_once()
+
+    def test_catches_up_in_batches(
+        self,
+        instances: list[TantivyBackend],
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - More changes than one call applies
+        WHEN:
+            - Another instance searches twice
+        THEN:
+            - The first search applies one batch, the second the rest
+        """
+        a, b = instances
+        mocker.patch.object(_replica, "_BATCH_SIZE", 2)
+        for _ in range(3):
+            a.add_or_update(DocumentFactory(content="apple"))
+
+        assert len(b.search_ids("apple", None)) == 2
+        assert len(b.search_ids("apple", None)) == 3
+
+    def test_changes_deleted_while_catching_up_load_the_snapshot(
+        self,
+        instances: list[TantivyBackend],
+        mocker: MockerFixture,
+    ):
+        """
+        GIVEN:
+            - A copy lacking changes
+        WHEN:
+            - Another instance stores a snapshot and deletes them, just before
+              the copy reads them
+        THEN:
+            - The copy loads the snapshot instead of skipping them
+        """
+        a, b = instances
+        documents = [DocumentFactory(content="apple") for _ in range(3)]
+        a.add_or_update(documents[0])
+        assert b.search_ids("apple", None) == [documents[0].pk]
+        a.add_or_update(documents[1])
+        a.add_or_update(documents[2])
+        changes_after = _replica._changes_after
+        patched = mocker.patch.object(_replica, "_changes_after")
+
+        def snapshot_first(change_id: int):
+            if patched.call_count == 1:
+                _replica.snapshot(a)
+            return changes_after(change_id)
+
+        patched.side_effect = snapshot_first
+
+        assert sorted(b.search_ids("apple", None)) == sorted(d.pk for d in documents)
 
     def test_new_instance_starts_from_the_snapshot(
         self,
