@@ -7,6 +7,7 @@ from documents.management.commands.base import PaperlessCommand
 from documents.models import Document
 from documents.search import get_backend
 from documents.search import needs_rebuild
+from documents.search import refresh_index
 from documents.search import reset_backend
 from documents.search import wipe_index
 
@@ -61,9 +62,13 @@ class Command(PaperlessCommand):
     def handle(self, *args, **options):
         with transaction.atomic():
             if options["command"] == "reindex":
-                if options.get("if_needed") and not needs_rebuild(settings.INDEX_DIR):
-                    self.stdout.write("Search index is up to date.")
-                    return
+                if options.get("if_needed"):
+                    if settings.SHARED_NOTHING:
+                        # Another instance may have built it already
+                        refresh_index(settings.INDEX_DIR, timeout=-1)
+                    if not needs_rebuild(settings.INDEX_DIR):
+                        self.stdout.write("Search index is up to date.")
+                        return
                 if options.get("recreate"):
                     wipe_index(settings.INDEX_DIR)
 

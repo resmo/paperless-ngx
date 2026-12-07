@@ -18,6 +18,7 @@ import pikepdf
 import pytest
 from django.core.files.storage import storages
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 
 from documents import media_storage
 from documents import tasks
@@ -29,11 +30,16 @@ from documents.data_models import DocumentSource
 from documents.models import Document
 from documents.models import ShareLink
 from documents.models import ShareLinkBundle
+from documents.search import TantivyBackend
+from documents.search import get_backend
 from documents.tests.test_consumer import CopyParser
 from documents.tests.test_consumer import FaultyParser
+from paperless_testing.factories import DocumentFactory
 from paperless_testing.samples import SIMPLE_DIGITAL_PDF
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from django.core.files.storage import Storage
     from pytest_django.fixtures import Settings
     from pytest_mock import MockerFixture
@@ -299,3 +305,105 @@ class TestSharedFiles:
         assert response.status_code == 200
         with storages["media"].open("shared/logo/simple.jpg") as f:
             assert b"".join(response.streaming_content) == f.read()
+
+
+@pytest.mark.django_db
+@pytest.mark.usefixtures("shared_nothing")
+class TestSearchIndex:
+    """Two instances, each with its own index directory."""
+
+    @pytest.fixture
+    def instances(self, tmp_path: Path) -> Iterator[list[TantivyBackend]]:
+        backends = []
+        for name in ("a", "b"):
+            (tmp_path / name).mkdir()
+            backend = TantivyBackend(path=tmp_path / name)
+            backend.open()
+            backends.append(backend)
+        yield backends
+        for backend in backends:
+            backend.close()
+
+    def test_writes_reach_other_instances(self, instances: list[TantivyBackend]):
+        """
+        GIVEN:
+            - Two instances
+        WHEN:
+            - Each indexes a document, then one deletes the other's
+        THEN:
+            - Both instances find what the other wrote, and miss what it deleted
+        """
+        a, b = instances
+        first = DocumentFactory(content="apple")
+        second = DocumentFactory(content="banana")
+
+        a.add_or_update(first)
+        b.add_or_update(second)
+
+        for backend in instances:
+            assert backend.search_ids("apple", None) == [first.pk]
+            assert backend.search_ids("banana", None) == [second.pk]
+
+        a.remove(second.pk)
+
+        assert b.search_ids("banana", None) == []
+        assert b.search_ids("apple", None) == [first.pk]
+
+    def test_rebuild_reaches_other_instances(
+        self,
+        instances: list[TantivyBackend],
+        tmp_path: Path,
+    ):
+        """
+        GIVEN:
+            - An indexed document
+        WHEN:
+            - One instance rebuilds the index without it
+            - A new instance starts
+        THEN:
+            - No instance finds the document anymore
+            - The stored index has no files of the old one
+        """
+        a, b = instances
+        removed = DocumentFactory(content="apple")
+        a.add_or_update(removed)
+        kept = DocumentFactory(content="apple")
+
+        b.rebuild(Document.objects.filter(pk=kept.pk))
+
+        (tmp_path / "c").mkdir()
+        c = TantivyBackend(path=tmp_path / "c")
+        c.open()
+        for backend in (a, b, c):
+            assert backend.search_ids("apple", None) == [kept.pk]
+        c.close()
+        stored = set(_stored_names(media_storage.shared_dir() / "index"))
+        local = {
+            p.name
+            for p in (tmp_path / "b").iterdir()
+            if not p.name.startswith((".tantivy", ".replica"))
+        }
+        assert stored == local
+
+    def test_new_instance_pulls_instead_of_rebuilding(
+        self,
+        instances: list[TantivyBackend],
+        paperless_dirs: PaperlessDirs,
+    ):
+        """
+        GIVEN:
+            - An index written by another instance
+        WHEN:
+            - A new instance checks at startup whether to rebuild its index
+        THEN:
+            - It pulls the stored index instead of rebuilding it
+        """
+        a, _ = instances
+        document = DocumentFactory(content="apple")
+        a.add_or_update(document)
+        stdout = io.StringIO()
+
+        call_command("document_index", "reindex", "--if-needed", stdout=stdout)
+
+        assert "up to date" in stdout.getvalue()
+        assert get_backend().search_ids("apple", None) == [document.pk]
