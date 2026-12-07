@@ -122,6 +122,11 @@ def push(index_dir: Path) -> None:
     (index_dir / _VERSION_FILE).write_text(str(version))
 
 
+def forget(index_dir: Path) -> None:
+    """Have the next pull replace the local copy, for example after a failed push."""
+    (index_dir / _VERSION_FILE).unlink(missing_ok=True)
+
+
 def refresh(index_dir: Path, timeout: float = 5) -> bool:
     """
     Pull a newer stored copy, if there is one. Waits up to timeout seconds for

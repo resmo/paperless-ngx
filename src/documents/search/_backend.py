@@ -255,7 +255,12 @@ class WriteBatch:
                         "Could not acquire the shared index lock within "
                         f"{self._lock_timeout}s",
                     ) from e
-                _replica.pull(self._backend._path)
+                try:
+                    _replica.pull(self._backend._path)
+                except OSError as e:
+                    raise SearchIndexLockError(
+                        "Could not fetch the search index",
+                    ) from e
             except BaseException:
                 self._shared_lock.close()
                 self._lock.release()
@@ -294,11 +299,13 @@ class WriteBatch:
                 if self._shared_lock is not None:
                     try:
                         _replica.push(self._backend._path)
-                    except OSError:
-                        logger.exception(
-                            "Could not store the search index, other instances "
-                            "do not see this change until it is stored again",
-                        )
+                    except OSError as e:
+                        # The next write starts from the stored copy, without
+                        # this change, so the caller must retry it
+                        _replica.forget(self._backend._path)
+                        raise SearchIndexLockError(
+                            "Could not store the search index",
+                        ) from e
         finally:
             # Always release the writer (and Tantivy's internal writer lock),
             # even if commit/merge/reload raised, so the next batch can acquire

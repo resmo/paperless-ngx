@@ -407,3 +407,41 @@ class TestSearchIndex:
 
         assert "up to date" in stdout.getvalue()
         assert get_backend().search_ids("apple", None) == [document.pk]
+
+    @pytest.mark.parametrize("step", ["fetch", "store"])
+    def test_failed_update_is_retried(
+        self,
+        instances: list[TantivyBackend],
+        mocker: MockerFixture,
+        step: str,
+    ):
+        """
+        GIVEN:
+            - The media storage fails while the latest index is fetched, or
+              while the update is stored
+        WHEN:
+            - A document is indexed
+        THEN:
+            - The update is scheduled again
+            - No instance has it until then, the next write starts from the
+              stored copy
+        """
+        a, b = instances
+        b.add_or_update(DocumentFactory(content="banana"))
+        if step == "store":
+            assert a.search_ids("banana", None) != []
+        failing = mocker.patch.object(
+            media_storage,
+            "copy",
+            side_effect=OSError("down"),
+        )
+        retry = mocker.patch("documents.tasks.index_document.apply_async")
+        document = DocumentFactory(content="apple")
+
+        a.add_or_update(document)
+
+        retry.assert_called_once_with(args=[document.pk], countdown=60)
+        mocker.stop(failing)
+        for backend in instances:
+            assert backend.search_ids("apple", None) == []
+            assert backend.search_ids("banana", None) != []
