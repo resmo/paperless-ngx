@@ -414,7 +414,7 @@ class TestSearchIndex:
         local = {
             p.name
             for p in (tmp_path / "b").iterdir()
-            if not p.name.startswith((".tantivy", ".replica"))
+            if not p.name.startswith(".tantivy")
         }
         assert stored == local
 
@@ -440,6 +440,38 @@ class TestSearchIndex:
 
         assert "up to date" in stdout.getvalue()
         assert get_backend().search_ids("apple", None) == [document.pk]
+
+    @pytest.mark.parametrize("lost", ["all", "latest"])
+    def test_lost_redis_state_loses_no_update(
+        self,
+        instances: list[TantivyBackend],
+        shared_nothing: FakeRedis,
+        lost: str,
+    ):
+        """
+        GIVEN:
+            - Two instances with the same copy of the index
+            - One indexes a document, then Redis loses all its data, or falls
+              back to a snapshot from before that write
+        WHEN:
+            - The other instance indexes a document
+        THEN:
+            - Both instances find both documents
+        """
+        a, b = instances
+        a.add_or_update(DocumentFactory(content="apple"))
+        assert b.search_ids("apple", None) != []
+        snapshot = dict(shared_nothing.values)
+        banana = DocumentFactory(content="banana")
+        a.add_or_update(banana)
+        shared_nothing.values = {} if lost == "all" else snapshot
+
+        cherry = DocumentFactory(content="cherry")
+        b.add_or_update(cherry)
+
+        for backend in instances:
+            assert backend.search_ids("banana", None) == [banana.pk]
+            assert backend.search_ids("cherry", None) == [cherry.pk]
 
     @pytest.mark.parametrize("step", ["fetch", "store"])
     def test_failed_update_is_retried(

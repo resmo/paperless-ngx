@@ -3,8 +3,13 @@ The search index when instances share no file system (PAPERLESS_SHARED_NOTHING).
 
 Every instance keeps a local copy of the index, the media storage holds the
 latest one. A writer holds the shared index lock, pulls the latest copy, writes
-and pushes it back, then counts up the version in Redis. Readers pull when that
-version differs from the one of their copy.
+and pushes it back with a new version. The version stored with the index tells
+whether a copy is the latest, Redis holds it too, so that readers find out
+without asking the media storage. Readers pull when the version in Redis
+differs from the one of their copy.
+
+A version is random, never a counter: Redis may lose its data or fall back to
+an older snapshot, and must not bring back a version some copy already has.
 
 Tantivy never changes a segment file once written, so only new segment files
 and the few files written in place (meta.json and the dot files) are copied.
@@ -13,6 +18,7 @@ and the few files written in place (meta.json and the dot files) are copied.
 from __future__ import annotations
 
 import logging
+import uuid
 from typing import TYPE_CHECKING
 
 from django.conf import settings
@@ -48,16 +54,31 @@ def _version_key() -> str:
     return f"{settings._REDIS_KEY_PREFIX}paperless:search-index-version"
 
 
-def _stored_version() -> int:
+def _announced_version() -> str:
+    """The version in Redis, which may be outdated."""
     value = shared_lock.redis_client().get(_version_key())
-    return int(value) if value is not None else 0
+    return value.decode() if value is not None else ""
 
 
-def _local_version(index_dir: Path) -> int | None:
+def _announce(version: str) -> None:
+    shared_lock.redis_client().set(_version_key(), version)
+
+
+def _local_version(index_dir: Path) -> str | None:
     try:
-        return int((index_dir / _VERSION_FILE).read_text())
-    except (FileNotFoundError, ValueError):
+        return (index_dir / _VERSION_FILE).read_text()
+    except FileNotFoundError:
         return None
+
+
+def _stored_files() -> tuple[dict[str, Path], str]:
+    """The files of the stored index, and its version."""
+    stored = {path.name: path for path in media_storage.iter_files(_stored_dir())}
+    version = ""
+    if _VERSION_FILE in stored:
+        with media_storage.open_file(stored.pop(_VERSION_FILE)) as f:
+            version = f.read().decode()
+    return stored, version
 
 
 def _in_order(names: set[str]) -> list[str]:
@@ -85,14 +106,15 @@ def pull(index_dir: Path) -> bool:
     Make the local copy the stored one, if it is older. The caller holds LOCK.
     Returns whether the local copy changed.
     """
-    version = _stored_version()
+    stored, version = _stored_files()
+    # Corrects Redis, should it have lost the version
+    _announce(version)
     if version == _local_version(index_dir):
         return False
-    stored = {path.name: path for path in media_storage.iter_files(_stored_dir())}
     index_dir.mkdir(parents=True, exist_ok=True)
     if "meta.json" not in stored:
         # Nothing stored yet, the next write stores the local copy
-        (index_dir / _VERSION_FILE).write_text(str(version))
+        (index_dir / _VERSION_FILE).write_text(version)
         return False
     local = _local_files(index_dir)
     for name in _in_order(set(stored)):
@@ -104,22 +126,25 @@ def pull(index_dir: Path) -> bool:
         download.replace(index_dir / name)
     for name in local.keys() - stored.keys():
         local[name].unlink()
-    (index_dir / _VERSION_FILE).write_text(str(version))
+    (index_dir / _VERSION_FILE).write_text(version)
     return True
 
 
 def push(index_dir: Path) -> None:
     """Store the local copy as the latest one. The caller holds LOCK."""
-    stored = {path.name for path in media_storage.iter_files(_stored_dir())}
+    stored, _ = _stored_files()
     local = _local_files(index_dir)
     for name in _in_order(set(local)):
         if name in stored and not _changes(name):
             continue
         media_storage.copy(local[name], _stored_dir() / name)
-    for name in stored - local.keys():
+    for name in stored.keys() - local.keys():
         media_storage.delete(_stored_dir() / name)
-    version = shared_lock.redis_client().incr(_version_key())
-    (index_dir / _VERSION_FILE).write_text(str(version))
+    # Stored last, so the version only names a complete index
+    version = uuid.uuid4().hex
+    (index_dir / _VERSION_FILE).write_text(version)
+    media_storage.copy(index_dir / _VERSION_FILE, _stored_dir() / _VERSION_FILE)
+    _announce(version)
 
 
 def forget(index_dir: Path) -> None:
@@ -133,7 +158,7 @@ def refresh(index_dir: Path, timeout: float = 5) -> bool:
     a writer to finish, else keeps the local copy for now. Returns whether the
     local copy changed.
     """
-    if _stored_version() == _local_version(index_dir):
+    if _announced_version() == _local_version(index_dir):
         return False
     try:
         with shared_lock.shared_lock(LOCK, timeout):
