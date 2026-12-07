@@ -252,6 +252,12 @@ _MEDIA_STORAGE = parse_media_storage()
 if _MEDIA_STORAGE is not None:
     STORAGES["media"] = _MEDIA_STORAGE
 
+# Instances share no file system: state they share goes through the media
+# storage and Redis instead
+SHARED_NOTHING = get_bool_from_env("PAPERLESS_SHARED_NOTHING")
+if SHARED_NOTHING and _MEDIA_STORAGE is None:
+    raise ImproperlyConfigured("PAPERLESS_SHARED_NOTHING needs PAPERLESS_S3_BUCKET")
+
 _CELERY_REDIS_URL, _CHANNELS_REDIS_URL = parse_redis_url(
     os.getenv("PAPERLESS_REDIS", None),
 )

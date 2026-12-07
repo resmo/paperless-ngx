@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 
     from documents.models import Document
     from paperless_testing.dirs import PaperlessDirs
+    from paperless_testing.redis import FakeRedis
 
 
 @pytest.fixture()
@@ -78,6 +79,24 @@ def remote_media(
                 storage.save(file.relative_to(paperless_dirs.media_dir).as_posix(), f)
             file.unlink()
     return storage
+
+
+@pytest.fixture
+def shared_nothing(
+    remote_media: "Storage",
+    settings: "Settings",
+    mocker: "MockerFixture",
+) -> "FakeRedis":
+    """
+    Instances share no file system, so shared state goes through the media
+    storage and Redis, here an in-memory one.
+    """
+    from paperless_testing.redis import FakeRedis
+
+    settings.SHARED_NOTHING = True
+    redis = FakeRedis()
+    mocker.patch("documents.shared_lock.redis_client", return_value=redis)
+    return redis
 
 
 @pytest.fixture

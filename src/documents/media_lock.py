@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING
 from django.conf import settings
 from filelock import FileLock
 
+from documents.shared_lock import shared_lock
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -29,8 +31,13 @@ def media_lock(timeout: float = -1) -> Iterator[None]:
     the default thread_local=True keeps the hold count per thread, so the
     same thread re-enters while other threads and processes are excluded.
     The timeout goes to acquire() because a singleton rejects construction
-    with different parameters. A negative timeout waits forever.
+    with different parameters. A negative timeout waits forever. When nothing
+    is shared between instances, a lock in Redis takes its place.
     """
+    if settings.SHARED_NOTHING:
+        with shared_lock("media", timeout):
+            yield
+        return
     lock = FileLock(settings.MEDIA_LOCK, is_singleton=True)
     with lock.acquire(timeout=timeout):
         yield
